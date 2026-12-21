@@ -29,12 +29,15 @@ if type(globalEnv.__RoChessHubCleanup) == "function" then
 	pcall(globalEnv.__RoChessHubCleanup)
 end
 
-local LIB_BASE = "https://raw.githubusercontent.com/bevankeren/BeverlyLIB/main/"
+-- BeverlyLIB pinned to an immutable commit: branch URLs serve stale UI builds
+local LIB_REV = "326e5a3"
+local LIB_BASE = "https://raw.githubusercontent.com/bevankeren/BeverlyLIB/" .. LIB_REV .. "/"
+local LIB_REPO = "https://raw.githubusercontent.com/bevankeren/BeverlyLIB/refs/heads/main/"
 local REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/bevankeren/rochess/main/rochess.lua"
-local HUB_VERSION = "2.4.0"
+local HUB_VERSION = "2.5.0"
 
 -- ============================================================================
--- 1. CONFIGURATION & RUNTIME STATE
+-- 1. CONFIGURATION & RUNTIME ClientCtx
 -- ============================================================================
 local CONFIG = {
 	Enabled = true,
@@ -78,8 +81,18 @@ local CONFIG = {
 	FarmKeepPositive = true, -- Anti-Rungkat Guard: defer throw if expected Elo loss is unsafe
 }
 
-local STATE = {
+-- Re-execution epoch: a new run invalidates every loop of the previous one
+local EPOCH = (tonumber(rawget(globalEnv, "__RoChessSessionEpoch")) or 0) + 1
+rawset(globalEnv, "__RoChessSessionEpoch", EPOCH)
+if type(setthreadidentity) == "function" then
+	pcall(setthreadidentity, 8)
+end
+
+local ClientCtx = {
 	Alive = true,
+	EPOCH = EPOCH,
+	Unloaded = false,
+	Accent = Color3.fromRGB(232, 121, 155),
 	Connections = {},
 	App = nil,
 	Board = nil,
@@ -123,7 +136,7 @@ local STATE = {
 	PrefetchFen4 = "",
 	PrefetchGen = 0,
 	PrefetchDone = nil, -- { done = false, res = nil, fen4 = "", cacheKey = "", gen = 0 }
-	-- Opponent Engine Detector, Clock Pressure & Dynamic Auto-Adapt state
+	-- Opponent Engine Detector, Clock Pressure & Dynamic Auto-Adapt ClientCtx
 	Opp = {
 		gameRef = nil,
 		gameId = nil,
@@ -155,7 +168,7 @@ local STATE = {
 		adaptTier = nil,
 		lastAdaptPly = -1,
 	},
-	-- Auto Find Match, Auto Next Puzzle & Auto-Farm Elo state
+	-- Auto Find Match, Auto Next Puzzle & Auto-Farm Elo ClientCtx
 	AutoFindOverAt = 0,
 	AutoFindLastQueueAt = 0,
 	PuzzleDoneKey = "",
@@ -198,7 +211,7 @@ local STATE = {
 local Farm = {} -- Populated after UI helpers; single top-level module for Auto-Farm Elo
 
 local function trackConn(conn)
-	table.insert(STATE.Connections, conn)
+	table.insert(ClientCtx.Connections, conn)
 	return conn
 end
 
@@ -220,6 +233,7 @@ local function getTeleportLoaderSource()
 end
 
 -- ============================================================================
+
 -- 2. INDEPENDENT PURE LUAU CHESS ENGINE (ZERO DEPENDENCY ON GAME'S Chess.Bot)
 -- ============================================================================
 local PureChess = {}
@@ -1883,6 +1897,7 @@ do
 end
 
 -- ============================================================================
+
 -- 3. HYBRID ENGINE ROUTER (TIMEOUT-SAFE STOCKFISH + PONDER PREFETCH + LUAU)
 -- ============================================================================
 local function fen4Key(fen)
@@ -1895,14 +1910,14 @@ local function fenCacheKey(fen, modeGroup)
 end
 
 local function cachePut(key, val)
-	if not STATE.Cache[key] then
-		table.insert(STATE.CacheOrder, key)
-		if #STATE.CacheOrder > STATE.CacheMax then
-			local old = table.remove(STATE.CacheOrder, 1)
-			STATE.Cache[old] = nil
+	if not ClientCtx.Cache[key] then
+		table.insert(ClientCtx.CacheOrder, key)
+		if #ClientCtx.CacheOrder > ClientCtx.CacheMax then
+			local old = table.remove(ClientCtx.CacheOrder, 1)
+			ClientCtx.Cache[old] = nil
 		end
 	end
-	STATE.Cache[key] = val
+	ClientCtx.Cache[key] = val
 end
 
 local function countFenPieces(fen)
@@ -1978,10 +1993,10 @@ local function resolveSessionTimeControl(sess)
 end
 
 local function cancelPrefetchState()
-	STATE.PrefetchGen += 1
-	STATE.PrefetchKey = ""
-	STATE.PrefetchFen4 = ""
-	STATE.PrefetchDone = nil
+	ClientCtx.PrefetchGen += 1
+	ClientCtx.PrefetchKey = ""
+	ClientCtx.PrefetchFen4 = ""
+	ClientCtx.PrefetchDone = nil
 end
 
 local function isStockfishSource(src)
@@ -2030,7 +2045,7 @@ local function httpRequestWithTimeout(opts, timeoutSec, cancelFn)
 	end)
 	local deadline = os.clock() + (timeoutSec or 2.6)
 	while not box.done do
-		if (not STATE.Alive) or (cancelFn and cancelFn()) then
+		if (not ClientCtx.Alive) or (cancelFn and cancelFn()) then
 			return false, "cancelled"
 		end
 		if os.clock() >= deadline then
@@ -2052,7 +2067,7 @@ local function queryVpsStockfish(fen, depth, movetimeMs, multipv, timeoutSec, ca
 	if not hasVpsConfigured() then
 		return nil, "no_vps"
 	end
-	if os.clock() < STATE.VpsCooldownUntil then
+	if os.clock() < ClientCtx.VpsCooldownUntil then
 		return nil, "vps_cooldown"
 	end
 	local isSpeculative = (type(reqOpts) == "table" and reqOpts.speculative == true)
@@ -2087,9 +2102,9 @@ local function queryVpsStockfish(fen, depth, movetimeMs, multipv, timeoutSec, ca
 	end
 	if not ok or type(res) ~= "table" or not res.Success or res.StatusCode ~= 200 then
 		if not noPenalty then
-			STATE.VpsFailStreak += 1
-			if STATE.VpsFailStreak >= 2 then
-				STATE.VpsCooldownUntil = os.clock() + 12
+			ClientCtx.VpsFailStreak += 1
+			if ClientCtx.VpsFailStreak >= 2 then
+				ClientCtx.VpsCooldownUntil = os.clock() + 12
 			end
 		end
 		return nil, tostring(res)
@@ -2100,9 +2115,9 @@ local function queryVpsStockfish(fen, depth, movetimeMs, multipv, timeoutSec, ca
 			return nil, "preempted"
 		end
 		if not noPenalty then
-			STATE.VpsFailStreak += 1
-			if STATE.VpsFailStreak >= 2 then
-				STATE.VpsCooldownUntil = os.clock() + 12
+			ClientCtx.VpsFailStreak += 1
+			if ClientCtx.VpsFailStreak >= 2 then
+				ClientCtx.VpsCooldownUntil = os.clock() + 12
 			end
 		end
 		return nil, "bad_json"
@@ -2113,8 +2128,8 @@ local function queryVpsStockfish(fen, depth, movetimeMs, multipv, timeoutSec, ca
 		return nil, "no_move"
 	end
 	if not noPenalty then
-		STATE.VpsFailStreak = 0
-		STATE.VpsCooldownUntil = 0
+		ClientCtx.VpsFailStreak = 0
+		ClientCtx.VpsCooldownUntil = 0
 	end
 
 	local ponderUci = (type(data.ponder) == "string" and #data.ponder >= 4) and data.ponder
@@ -2187,7 +2202,7 @@ local function queryStockfishOnline(fen, depth, timeoutSec, cancelFn)
 	if type(httpRequest) ~= "function" then
 		return nil, "no_http"
 	end
-	if os.clock() < STATE.SfCooldownUntil then
+	if os.clock() < ClientCtx.SfCooldownUntil then
 		return nil, "cooldown"
 	end
 	local d = math.clamp(depth or 12, 1, 15)
@@ -2204,17 +2219,17 @@ local function queryStockfishOnline(fen, depth, timeoutSec, cancelFn)
 		return nil, "cancelled"
 	end
 	if not ok or type(res) ~= "table" or not res.Success or res.StatusCode ~= 200 then
-		STATE.SfFailStreak += 1
-		if STATE.SfFailStreak >= 2 then
-			STATE.SfCooldownUntil = os.clock() + 15
+		ClientCtx.SfFailStreak += 1
+		if ClientCtx.SfFailStreak >= 2 then
+			ClientCtx.SfCooldownUntil = os.clock() + 15
 		end
 		return nil, tostring(res)
 	end
 	local dok, data = pcall(HttpService.JSONDecode, HttpService, res.Body or "")
 	if not dok or type(data) ~= "table" or data.success ~= true then
-		STATE.SfFailStreak += 1
-		if STATE.SfFailStreak >= 2 then
-			STATE.SfCooldownUntil = os.clock() + 12
+		ClientCtx.SfFailStreak += 1
+		if ClientCtx.SfFailStreak >= 2 then
+			ClientCtx.SfCooldownUntil = os.clock() + 12
 		end
 		return nil, "bad_json"
 	end
@@ -2223,8 +2238,8 @@ local function queryStockfishOnline(fen, depth, timeoutSec, cancelFn)
 	if not bestUci then
 		return nil, "no_move"
 	end
-	STATE.SfFailStreak = 0
-	STATE.SfCooldownUntil = 0
+	ClientCtx.SfFailStreak = 0
+	ClientCtx.SfCooldownUntil = 0
 
 	local ponderUci = string.match(bestStr, "ponder%s+([a-h][1-8][a-h][1-8][qrbn]?)")
 	local pv = {}
@@ -2271,7 +2286,7 @@ local function queryLocalWs(fen, depth, cancelFn)
 	end)
 	pcall(ws.Send, ws, HttpService:JSONEncode({ fen = fen, depth = depth }))
 	local dl = os.clock() + 2.5
-	while not result and os.clock() < dl and STATE.Alive do
+	while not result and os.clock() < dl and ClientCtx.Alive do
 		if cancelFn and cancelFn() then break end
 		task.wait(0.02)
 	end
@@ -2316,11 +2331,11 @@ local function getEffectivePlayStyle(session, turbo, suspect, evalOverride, allo
 		return userStyle, false
 	end
 	-- During an armed Auto-Farm controlled-loss game, suppress AutoAdapt / Turbo escalation
-	if STATE.Farm.throwArmed and CONFIG.AutoFarm then
+	if ClientCtx.Farm.throwArmed and CONFIG.AutoFarm then
 		return userStyle, false
 	end
 
-	local o = STATE.Opp
+	local o = ClientCtx.Opp
 	if turbo or o.engineDetected or suspect then
 		if allowCommit and CONFIG.AutoAdapt then
 			o.adaptTier = 4
@@ -2368,9 +2383,9 @@ end
 -- Shared Query Profile between live solvePosition and launchPonderPrefetch so (depth, movetime, multipv) match identically
 local function computeQueryProfile(session, turbo, suspect)
 	local myMs = (session and session.myColor) and getLiveClockMs(session, session.myColor) or nil
-	local vpsReady = hasVpsConfigured() and os.clock() >= STATE.VpsCooldownUntil
+	local vpsReady = hasVpsConfigured() and os.clock() >= ClientCtx.VpsCooldownUntil
 	local effStyle, isAdapted = getEffectivePlayStyle(session, turbo, suspect, nil, false)
-	local baseMs = (session and session.kind == "online") and STATE.Opp.baseMs or nil
+	local baseMs = (session and session.kind == "online") and ClientCtx.Opp.baseMs or nil
 	local isBullet1 = (baseMs ~= nil and baseMs <= 65000)
 
 	local sfDepth = CONFIG.StockfishDepth
@@ -2378,7 +2393,7 @@ local function computeQueryProfile(session, turbo, suspect)
 	if vpsReady
 		and not turbo
 		and not suspect
-		and not (STATE.Opp.engineDetected and not STATE.Opp.spectatorPaused)
+		and not (ClientCtx.Opp.engineDetected and not ClientCtx.Opp.spectatorPaused)
 		and effStyle ~= "Full"
 		and session
 		and (session.kind == "online" or session.kind == "bot")
@@ -2448,11 +2463,11 @@ end
 
 local function lookupSfCache(f4, wantMultiPv, anyForLowClock)
 	if anyForLowClock or wantMultiPv <= 1 then
-		return STATE.Cache[f4 .. "|sf"] or STATE.Cache[f4 .. "|sf2"] or STATE.Cache[f4 .. "|sf3"]
+		return ClientCtx.Cache[f4 .. "|sf"] or ClientCtx.Cache[f4 .. "|sf2"] or ClientCtx.Cache[f4 .. "|sf3"]
 	elseif wantMultiPv == 2 then
-		return STATE.Cache[f4 .. "|sf2"] or STATE.Cache[f4 .. "|sf3"]
+		return ClientCtx.Cache[f4 .. "|sf2"] or ClientCtx.Cache[f4 .. "|sf3"]
 	end
-	return STATE.Cache[f4 .. "|sf3"]
+	return ClientCtx.Cache[f4 .. "|sf3"]
 end
 
 local function deriveResultCacheGroup(res)
@@ -2493,12 +2508,12 @@ local function applyGmMoveShaper(fen, session, rawRes, turbo, suspect)
 		or (rawRes.engineLabel or rawRes.source or "Stockfish")
 
 	local prof = GM_STYLE_PROFILES[effStyle]
-	if not prof or turbo or STATE.Opp.engineDetected or suspect then
+	if not prof or turbo or ClientCtx.Opp.engineDetected or suspect then
 		if isAdapted and rawRes.source == "VpsSF" then
 			out.gmRank = 1
 			out.gmLossCp = 0
 			out.engineLabel = string.format("%s · Auto→Full (PV1)", baseName)
-			out.engineKind = (turbo or STATE.Opp.engineDetected) and "turbo" or "vpssf"
+			out.engineKind = (turbo or ClientCtx.Opp.engineDetected) and "turbo" or "vpssf"
 		end
 		return out
 	end
@@ -2648,7 +2663,7 @@ local function launchPonderPrefetch(curFen, ponderUci, session)
 	if CONFIG.EngineMode == "Luau" then
 		return
 	end
-	if not hasVpsConfigured() or os.clock() < STATE.VpsCooldownUntil then
+	if not hasVpsConfigured() or os.clock() < ClientCtx.VpsCooldownUntil then
 		return
 	end
 
@@ -2661,28 +2676,28 @@ local function launchPonderPrefetch(curFen, ponderUci, session)
 	local nextFen = b:getFen()
 	local f4 = fen4Key(nextFen)
 
-	local turbo = CONFIG.AntiEngineTurbo and STATE.Opp.turboActive
-	local suspect = CONFIG.AntiEngineTurbo and STATE.Opp.suspect
+	local turbo = CONFIG.AntiEngineTurbo and ClientCtx.Opp.turboActive
+	local suspect = CONFIG.AntiEngineTurbo and ClientCtx.Opp.suspect
 	local prof = computeQueryProfile(session, turbo, suspect)
 	local cKey = f4 .. "|" .. prof.cacheGroup
 
 	if lookupSfCache(f4, prof.wantMultiPv, false) then
 		return
 	end
-	if STATE.PrefetchDone and not STATE.PrefetchDone.done and STATE.PrefetchFen4 == f4 and STATE.PrefetchKey == cKey then
+	if ClientCtx.PrefetchDone and not ClientCtx.PrefetchDone.done and ClientCtx.PrefetchFen4 == f4 and ClientCtx.PrefetchKey == cKey then
 		return
 	end
 
-	STATE.PrefetchGen += 1
-	local myPGen = STATE.PrefetchGen
+	ClientCtx.PrefetchGen += 1
+	local myPGen = ClientCtx.PrefetchGen
 	local pBox = { done = false, res = nil, fen4 = f4, cacheKey = cKey, gen = myPGen }
-	STATE.PrefetchKey = cKey
-	STATE.PrefetchFen4 = f4
-	STATE.PrefetchDone = pBox
+	ClientCtx.PrefetchKey = cKey
+	ClientCtx.PrefetchFen4 = f4
+	ClientCtx.PrefetchDone = pBox
 
 	task.spawn(function()
 		local cancelPrefetch = function()
-			return (not STATE.Alive) or (STATE.PrefetchGen ~= myPGen)
+			return (not ClientCtx.Alive) or (ClientCtx.PrefetchGen ~= myPGen)
 		end
 		local res = queryVpsStockfish(
 			nextFen,
@@ -2693,7 +2708,7 @@ local function launchPonderPrefetch(curFen, ponderUci, session)
 			cancelPrefetch,
 			{ speculative = true, noPenalty = true }
 		)
-		if res and STATE.Alive then
+		if res and ClientCtx.Alive then
 			res.engineLabel = (res.engineName or "Stockfish 19") .. " VPS (Ponder Hit)"
 			res.engineKind = "vpssf"
 			res.prefetched = true
@@ -2707,14 +2722,14 @@ end
 
 local function solvePosition(fen, session, gen, onStage)
 	local function isCancelled()
-		return (not STATE.Alive) or (gen ~= STATE.SearchGen)
+		return (not ClientCtx.Alive) or (gen ~= ClientCtx.SearchGen)
 	end
 	local function reportStage(label, kind, stageTag)
 		if isCancelled() then return end
-		STATE.ActiveEngine = label
-		STATE.ActiveEngineKind = kind or "thinking"
+		ClientCtx.ActiveEngine = label
+		ClientCtx.ActiveEngineKind = kind or "thinking"
 		if stageTag ~= nil then
-			STATE.ActiveStage = stageTag
+			ClientCtx.ActiveStage = stageTag
 		end
 		if onStage then
 			onStage(label, kind)
@@ -2741,7 +2756,7 @@ local function solvePosition(fen, session, gen, onStage)
 				})
 				if enriched then
 					if not isCancelled() then
-						STATE.ActiveStage = nil
+						ClientCtx.ActiveStage = nil
 					end
 					return enriched
 				end
@@ -2754,14 +2769,14 @@ local function solvePosition(fen, session, gen, onStage)
 		reportStage("Farm · Blunder", "farm", "luau")
 		local throwRes = Farm.pickThrowMove(fen, session, isCancelled)
 		if throwRes and not isCancelled() then
-			STATE.ActiveStage = nil
+			ClientCtx.ActiveStage = nil
 			return throwRes
 		end
 	end
 
-	local farmThrowSuppress = (CONFIG.AutoFarm and STATE.Farm.throwArmed == true)
-	local turbo = (not farmThrowSuppress) and CONFIG.AntiEngineTurbo and STATE.Opp.turboActive and session and session.kind == "online"
-	local suspect = (not farmThrowSuppress) and CONFIG.AntiEngineTurbo and STATE.Opp.suspect and session and session.kind == "online"
+	local farmThrowSuppress = (CONFIG.AutoFarm and ClientCtx.Farm.throwArmed == true)
+	local turbo = (not farmThrowSuppress) and CONFIG.AntiEngineTurbo and ClientCtx.Opp.turboActive and session and session.kind == "online"
+	local suspect = (not farmThrowSuppress) and CONFIG.AntiEngineTurbo and ClientCtx.Opp.suspect and session and session.kind == "online"
 	local prof = computeQueryProfile(session, turbo, suspect)
 	local liveF4 = fen4Key(fen)
 
@@ -2780,7 +2795,7 @@ local function solvePosition(fen, session, gen, onStage)
 			end
 		end
 		if not isCancelled() then
-			STATE.ActiveStage = nil
+			ClientCtx.ActiveStage = nil
 		end
 		return hitCopy
 	end
@@ -2793,7 +2808,7 @@ local function solvePosition(fen, session, gen, onStage)
 		end
 
 		-- 2. If a matching speculative prefetch is already in-flight for this live fen4, await up to 0.65s (0.35s under <8s)
-		local pBox = STATE.PrefetchDone
+		local pBox = ClientCtx.PrefetchDone
 		if pBox and not pBox.done and pBox.fen4 == liveF4 then
 			local tAwait0 = os.clock()
 			local awaitLimit = prof.lowClockSwitch and 0.35 or 0.65
@@ -2823,12 +2838,12 @@ local function solvePosition(fen, session, gen, onStage)
 	-- 3. Apply lowClockSwitch (< 8s) only AFTER cache + active ponder check missed
 	local mode = prof.lowClockSwitch and "Luau" or CONFIG.EngineMode
 	if mode == "Luau" then
-		local luauHit = STATE.Cache[fenCacheKey(fen, "luau")]
+		local luauHit = ClientCtx.Cache[fenCacheKey(fen, "luau")]
 		if luauHit then
 			local hitCopy = table.clone(luauHit)
 			hitCopy.ms = 0
 			if not isCancelled() then
-				STATE.ActiveStage = nil
+				ClientCtx.ActiveStage = nil
 			end
 			return hitCopy
 		end
@@ -2893,7 +2908,7 @@ local function solvePosition(fen, session, gen, onStage)
 		end
 
 		if not res and not isCancelled() then
-			if os.clock() >= STATE.SfCooldownUntil then
+			if os.clock() >= ClientCtx.SfCooldownUntil then
 				local cloudTag = vpsAttempted and "Stockfish Cloud (VPS Fallback)" or (turbo and "Stockfish Turbo" or "Stockfish Cloud")
 				reportStage(cloudTag, "thinking", "cloud")
 				local cloudTimeout = vpsAttempted and prof.sfTimeout or prof.sfStandaloneTimeout
@@ -2913,7 +2928,7 @@ local function solvePosition(fen, session, gen, onStage)
 	end
 
 	if not isCancelled() then
-		STATE.ActiveStage = nil
+		ClientCtx.ActiveStage = nil
 		if res then
 			-- v2.1.0 Fix #6a: never cache Book picks so Luau Opening Book stays varied across games
 			if res.source ~= "Book" then
@@ -2927,6 +2942,7 @@ local function solvePosition(fen, session, gen, onStage)
 end
 
 -- ============================================================================
+
 -- 4. ISOLATED VISUAL OVERLAY (gethui() ScreenGui — ZERO TOUCH ON ChessUI)
 -- ============================================================================
 local uiParent = (type(gethui) == "function" and gethui()) or CoreGui
@@ -3082,7 +3098,7 @@ local HUD = {
 	avatarImg = nil,
 	avatarRing = nil,
 	avatarAssets = {},
-	-- Runtime state
+	-- Runtime ClientCtx
 	dragging = false,
 	customPos = false,
 	tempHiddenForClick = false,
@@ -3129,7 +3145,7 @@ local function preloadCoachAvatars()
 	end
 	task.spawn(function()
 		for _, mood in ipairs(COACH_MOODS) do
-			if not STATE.Alive then
+			if not ClientCtx.Alive then
 				return
 			end
 			local path = "BeverlyHub/RoChess/coach_v1/" .. mood .. ".png"
@@ -3669,7 +3685,7 @@ local function clearArrows()
 		end
 	end
 	table.clear(activeArrows)
-	STATE.LastArrowSig = ""
+	ClientCtx.LastArrowSig = ""
 end
 
 local function drawBoardArrow(fromSq, toSq, flipped, sqPx, color, transparency, zOrder)
@@ -3910,50 +3926,40 @@ local function updateEvalBarVisual(cp, mate, flipped)
 end
 
 -- ============================================================================
--- 5. BEVERLYLIB INTERFACE (CLEAN, MINIMAL TOGGLES, POLISHED COPYWRITING)
+
 -- ============================================================================
+-- 5. BEVERLYLIB INTERFACE
+-- House style: BeverlyLIB 326e5a3, Side layout, 172px sidebar, 740x540, r=10,
+-- Dusty Rose palette. Every option ID and callback is unchanged from the
+-- original layout so the engine wiring in 06 keeps working verbatim.
+-- ============================================================================
+
+-- Shared overlay accent, mirrored from the Dusty Rose house palette
 local THEME = {
-	Accent = Color3.fromRGB(56, 217, 169),
+	Accent = Color3.fromRGB(232, 121, 155),
 	Gold = Color3.fromRGB(245, 196, 81),
 	Amber = Color3.fromRGB(235, 168, 76),
 }
 
-local function httpGetText(url, retries)
-	local attempts = retries or 3
-	for i = 1, attempts do
-		local ok, res = pcall(function()
-			return game:HttpGet(url)
-		end)
-		if ok and type(res) == "string" and #res > 50 and not string.find(res, "^404:") then
-			return res
-		end
-		if type(httpRequest) == "function" then
-			local rok, rres = pcall(httpRequest, { Url = url, Method = "GET" })
-			if rok and type(rres) == "table" and rres.Success and type(rres.Body) == "string" and #rres.Body > 50 then
-				return rres.Body
-			end
-		end
-		if i < attempts then
-			task.wait(0.3 * i)
-		end
-	end
-	return nil
-end
-
+-- Tries the immutable pin first, then the branch; rejects 404 bodies
 local function loadRemoteLua(path)
-	local src = httpGetText(LIB_BASE .. path, 3)
-	if not src then
-		return nil, "Failed to download " .. path
+	local attempts = { LIB_BASE .. path, LIB_REPO .. path }
+	for _, url in ipairs(attempts) do
+		for _ = 1, 2 do
+			local ok, src = pcall(function() return game:HttpGet(url) end)
+			if ok and type(src) == "string" and #src > 50 and not string.find(src, "^404:") then
+				local fn = loadstring(src)
+				if type(fn) == "function" then
+					local okRun, mod = pcall(fn)
+					if okRun and type(mod) == "table" then
+						return mod
+					end
+				end
+			end
+			task.wait(0.25)
+		end
 	end
-	local fn, compileErr = loadstring(src)
-	if type(fn) ~= "function" then
-		return nil, "Compile error in " .. path .. ": " .. tostring(compileErr)
-	end
-	local ok, mod = pcall(fn)
-	if not ok then
-		return nil, "Runtime error in " .. path .. ": " .. tostring(mod)
-	end
-	return mod, nil
+	return nil, "Failed to download " .. path
 end
 
 local Library, libErr = loadRemoteLua("Library.lua")
@@ -3970,24 +3976,107 @@ local SaveManager = loadRemoteLua("addons/SaveManager.lua")
 local Options = Library.Options
 local Toggles = Library.Toggles
 
+-- Brand logo: validated PNG byte count + magic header before getcustomasset
+local function resolveBrandLogo()
+	if ClientCtx.__brandLogoResolved then
+		return ClientCtx.__brandLogo
+	end
+	ClientCtx.__brandLogoResolved = true
+	local LOGO_PNG = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAXklEQVR42u3XuQ0AIBADwWubWmiQLkwJ6D4wkoMNkSYCY2tMe5kJEDiEQ20AOCsDIFkKgKJCABTnAqCpPwBojhuASwkggAC8AN2Eeg1pBgnFJKMYpRSznOZjor9hSxuR9Ap7KMMX7QAAAABJRU5ErkJggg=="
+	local LOGO_BYTES = 151
+	local decode = rawget(_G, "base64_decode") or rawget(_G, "Base64Decode")
+	local assetFn = rawget(_G, "getcustomasset") or rawget(_G, "getsynasset")
+	if type(decode) ~= "function" or type(assetFn) ~= "function" or type(writefile) ~= "function" then
+		return nil
+	end
+	local ok, data = pcall(decode, LOGO_PNG)
+	if not ok or type(data) ~= "string" or #data ~= LOGO_BYTES or data:sub(1, 8) ~= "\137PNG\r\n\26\n" then
+		warn("[RoChess] brand logo failed validation")
+		return nil
+	end
+	if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder("Fluffy") then
+		pcall(makefolder, "Fluffy")
+	end
+	local path = "Fluffy/logo_" .. LOGO_BYTES .. ".png"
+	pcall(writefile, path, data)
+	local okAsset, asset = pcall(assetFn, path)
+	if okAsset and type(asset) == "string" then
+		ClientCtx.__brandLogo = asset
+		return asset
+	end
+	return nil
+end
+
 local Window = Library:CreateWindow({
-	Title = "BeverlyHub",
-	Badge = "RoChess",
-	Footer = "RoChess! · Hybrid Stockfish Engine",
-	FooterLeft = "BeverlyHub",
-	FooterRight = "v" .. HUB_VERSION,
-	Size = UDim2.fromOffset(575, 535),
-	Center = true,
-	AutoShow = true,
-	Resizable = true,
-	TabLayout = "Top",
-	NotifySide = "Right",
+	Title                  = "Fluffy",
+	Version                = "RoChess",
+	Icon                   = resolveBrandLogo(),
+	IconSize               = UDim2.fromOffset(22, 22),
+	Badge                  = "v" .. HUB_VERSION,
+	TabLayout              = "Side",
+	SideTabsWidth          = 172,
+	Size                   = UDim2.fromOffset(740, 540),
+	CornerRadius           = 10,
+	IconRail               = false,
+	ExpandIconRail         = false,
+	ModuleAccents          = false,
+	AdaptiveColumns        = true,
+	ShowProfile            = true,
+	Username               = true,
+	ScriptStatus           = true,
+	ScriptHeartbeatTimeout = 12,
+	GlobalSearch           = true,
+	Footer                 = "",
+	FooterLeft             = "Fluffy · RoChess",
+	FooterRight            = "v" .. HUB_VERSION,
+	Center                 = true,
+	AutoShow               = true,
+	Resizable              = true,
+	NotifySide             = "Right",
+	ToggleKeybind          = Enum.KeyCode.RightShift,
+	Animations             = {
+		ToggleWindow = true,
+		TabSwitch    = true,
+		Groupbox     = true,
+		Dropdown     = true,
+		KeyPicker    = true,
+		ScriptPulse  = false,
+	},
+})
+ClientCtx.Window = Window
+if Library.ScreenGui then
+	pcall(function() Library.ScreenGui:SetAttribute("FluffyOwner", "RoChess") end)
+end
+if Library.OverlayScreenGui then
+	pcall(function() Library.OverlayScreenGui:SetAttribute("FluffyOwner", "RoChess") end)
+end
+if type(Window.SetProfile) == "function" then
+	pcall(Window.SetProfile, Window, { Name = LocalPlayer.DisplayName, Game = "RoChess" })
+end
+pcall(function() Window:SetScriptStatus("Idle", "RoChess") end)
+
+local catMain  = Window:AddCategory({ Name = "Main",  Order = 1 })
+local catOther = Window:AddCategory({ Name = "Other", Order = 2 })
+
+Window:AddHomeTemplate({
+	Name     = "Home",
+	Icon     = "home",
+	Order    = 0,
+	Category = catMain,
+	Version  = "v" .. HUB_VERSION,
+	Edition  = "Premium",
+	Stats    = false,
+	Changes  = {
+		"Dusty Rose warm velvet redesign",
+		"Sidebar modules: Engine, Auto-Farm, Settings",
+		"Same engine core, same option ids",
+	},
 })
 
 local Tabs = {
-	Main = Window:AddTab("Engine", "cpu", "Board assist, engine mode, and live evaluation"),
-	Farm = Window:AddTab("Auto-Farm", "trending-up", "AFK Elo farming, anti-rungkat controlled losses, and stats"),
-	Settings = Window:AddTab("Settings", "settings", "Keybinds, offline tuning, themes, and configs"),
+	Main = catMain:AddTab({ Name = "Engine", Icon = "cpu" }),
+	Farm = catMain:AddTab({ Name = "Auto-Farm", Icon = "trending-up" }),
+	Settings = catOther:AddTab({ Name = "Settings", Icon = "settings" }),
 }
 
 local triggerRecalc -- forward declaration
@@ -4002,7 +4091,7 @@ local function scheduleRecalc()
 	recalcQueued = true
 	task.defer(function()
 		recalcQueued = false
-		if STATE.Alive and STATE.App and triggerRecalc then
+		if ClientCtx.Alive and ClientCtx.App and triggerRecalc then
 			triggerRecalc(true)
 		end
 	end)
@@ -4094,593 +4183,403 @@ local function syncConfigFromUI()
 	end
 	CONFIG.FarmHumanBreather = (Toggles.FarmHumanBreather == nil) or (Toggles.FarmHumanBreather.Value == true)
 	CONFIG.FarmKeepPositive = (Toggles.FarmKeepPositive == nil) or (Toggles.FarmKeepPositive.Value == true)
-	STATE.LastArrowSig = ""
+	ClientCtx.LastArrowSig = ""
 end
 
--- Tab 1 · Left: Board Assist & Automation
-local AssistBox = Tabs.Main:AddGroupbox({
-	Side = "Left",
-	Name = "Board Assist",
-	IconName = "compass",
-})
-
-AssistBox:AddToggle("BoardAssist", {
-	Text = "Enable Assist",
-	Default = true,
-	Tooltip = "Displays move suggestions and evaluation directly on the board.",
-}):AddKeyPicker("AssistKey", {
-	Default = "G",
-	Mode = "Toggle",
-	SyncToggleState = true,
-	Text = "Board Assist",
-}):AddColorPicker("ArrowColor", {
-	Default = Color3.fromRGB(56, 217, 169),
-	Title = "Arrow Color",
-})
-
-AssistBox:AddDropdown("VisualLayers", {
-	Text = "Visuals",
-	Multi = true,
-	Values = { "Best Move Arrow", "Opponent Ponder", "Square Highlights", "Eval Bar", "Engine Badge", "Dynamic Mode Colors" },
-	Default = { "Best Move Arrow", "Opponent Ponder", "Square Highlights", "Eval Bar", "Engine Badge", "Dynamic Mode Colors" },
-	Tooltip = "Select which visual guides appear over the board. Dynamic Mode Colors tints arrows & highlights per active engine/mode.",
-})
-
-AssistBox:AddDropdown("EngineMode", {
-	Text = "Engine",
-	Values = {
-		Hybrid = "Hybrid (VPS SF19 → Cloud → Luau)",
-		Stockfish = "Stockfish 19 VPS / Cloud",
-		Luau = "Offline Luau (~2000 Elo)",
-		LocalWS = "Local Bridge (WS)",
-	},
-	Default = "Hybrid",
-	Tooltip = "Hybrid prioritizes your self-hosted Stockfish 19 VPS, falls back to Stockfish Cloud, then Offline Luau under 8s or on error.",
-})
-
-AssistBox:AddSlider("StockfishDepth", {
-	Text = "Search Depth",
-	Default = 15,
-	Min = 8,
-	Max = 18,
-	Rounding = 0,
-	Suffix = " ply",
-	Tooltip = "Stockfish 19 VPS supports up to 18 ply with adaptive movetime (stockfish.online fallback auto-clamps to 15).",
-})
-
-AssistBox:AddDivider("Automation")
-
-AssistBox:AddToggle("AutoPlay", {
-	Text = "Auto Play",
-	Default = false,
-	Risky = true,
-	Tooltip = "Automatically plays the best move using simulated mouse input with verified retry.",
-})
-
-AssistBox:AddSlider("AutoDelayMin", {
-	Text = "Min Delay",
-	Default = 1.0,
-	Min = 0.2,
-	Max = 5.0,
-	Rounding = 1,
-	Suffix = "s",
-	Compact = true,
-	Tooltip = "Minimum random delay before playing a move.",
-})
-
-AssistBox:AddSlider("AutoDelayMax", {
-	Text = "Max Delay",
-	Default = 5.0,
-	Min = 0.5,
-	Max = 10.0,
-	Rounding = 1,
-	Suffix = "s",
-	Compact = true,
-	Tooltip = "Maximum random delay before playing a move.",
-})
-
-AssistBox:AddToggle("AutoNextPuzzle", {
-	Text = "Auto Next Puzzle",
-	Default = false,
-	Tooltip = "Automatically clicks Next with a short natural pause once a puzzle is finished.",
-})
-
-AssistBox:AddToggle("AutoFindMatch", {
-	Text = "Auto Find Match",
-	Default = false,
-	Tooltip = "Automatically queues a new online match when idle or after a game ends (pauses during tournaments).",
-})
-
-AssistBox:AddDropdown("AutoFindTc", {
-	Text = "Queue Time Control",
-	Values = {
-		Selected = "Current Selected",
-		["1+0"] = "Bullet 1 min",
-		["1+1"] = "Bullet 1 | 1",
-		["2+1"] = "Bullet 2 | 1",
-		["3+0"] = "Blitz 3 min",
-		["3+2"] = "Blitz 3 | 2",
-		["5+0"] = "Blitz 5 min",
-		["10+0"] = "Rapid 10 min",
-		["15+10"] = "Rapid 15 | 10",
-		["30+0"] = "Rapid 30 min",
-	},
-	Default = "Selected",
-	Tooltip = "Time control used by Auto Find Match.",
-})
-
--- Tab 1 · Right: Live Analysis & Anti-Engine Combat
-local AnalysisBox = Tabs.Main:AddGroupbox({
-	Side = "Right",
-	Name = "Live Analysis",
-	IconName = "activity",
-})
-
-AnalysisBox:AddLabel("MatchLabel", { Text = "Match: Idle", DoesWrap = false })
-AnalysisBox:AddLabel("EngineLabel", { Text = "Active Engine: Idle", DoesWrap = false })
-AnalysisBox:AddLabel("OpponentLabel", { Text = "Opponent: --", DoesWrap = false })
-AnalysisBox:AddLabel("BestMoveLabel", { Text = "Best Move: --", DoesWrap = false })
-AnalysisBox:AddLabel("EvalLabel", { Text = "Eval: 0.00  ·  Ready", DoesWrap = false })
-AnalysisBox:AddLabel("LineLabel", { Text = "Line: --", DoesWrap = true })
-
-AnalysisBox:AddDivider("Combat & Preferences")
-
-AnalysisBox:AddDropdown("PlayStyle", {
-	Text = "Play Style",
-	Values = {
-		GM = "GM (~2600 · Balanced)",
-		SuperGM = "Super-GM (~2850 · Sharp)",
-		Master = "Master (~2350 · Casual)",
-		Full = "Full Engine (~3500 · PV1)",
-	},
-	Default = "GM",
-	Tooltip = "Uses VPS MultiPV 2/3 to play authentic GM/Master moves & opening variety. Automatically adapts strength against sharp or engine opponents.",
-})
-
-AnalysisBox:AddToggle("AntiEngineTurbo", {
-	Text = "Anti-Engine Turbo",
-	Default = true,
-	Tooltip = "Detects engine opponents early via Stockfish agreement & cadence, prefetches ponder replies (0ms), and speeds up under pressure.",
-})
-
-AnalysisBox:AddToggle("PauseTurboOnSpectate", {
-	Text = "Pause Turbo on Spectate",
-	Default = true,
-	Tooltip = "Automatically pauses Turbo Mode while anyone is spectating your match, then resumes once spectators leave.",
-})
-
-AnalysisBox:AddToggle("OnlyMyTurn", {
-	Text = "My Turn Only",
-	Default = true,
-	Tooltip = "Hide arrows while waiting for your opponent (ponder prefetch still prepares your next reply).",
-})
-
-AnalysisBox:AddButton("Recalculate", function()
-	syncConfigFromUI()
-	STATE.VpsCooldownUntil = 0
-	STATE.VpsFailStreak = 0
-	STATE.SfCooldownUntil = 0
-	STATE.SfFailStreak = 0
-	STATE.AutoGen += 1
-	STATE.AutoPending = false
-	STATE.LastAutoKey = ""
-	STATE.AutoRetryAfter = 0
-	cancelPrefetchState()
-	local app = STATE.App
-	local sess = app and app.session
-	if sess and sess.engine then
-		local eng = (sess.kind == "analysis" or sess.kind == "review") and sess:engineAt(sess.viewPly) or sess.engine
-		if eng and type(eng.getFen) == "function" then
-			local okF, fStr = pcall(eng.getFen, eng)
-			if okF and type(fStr) == "string" then
-				local f4 = fen4Key(fStr)
-				STATE.Cache[f4 .. "|sf"] = nil
-				STATE.Cache[f4 .. "|sf2"] = nil
-				STATE.Cache[f4 .. "|sf3"] = nil
-				STATE.Cache[f4 .. "|luau"] = nil
-			end
-		end
-	end
-	if triggerRecalc then
-		triggerRecalc(true)
-	end
-end):AddButton("Clear Cache", function()
-	table.clear(STATE.Cache)
-	table.clear(STATE.CacheOrder)
-	PureChess.clearTT()
-	cancelPrefetchState()
-	STATE.VpsCooldownUntil = 0
-	STATE.VpsFailStreak = 0
-	STATE.SfCooldownUntil = 0
-	STATE.SfFailStreak = 0
-	STATE.AutoGen += 1
-	STATE.AutoPending = false
-	STATE.LastAutoKey = ""
-	STATE.AutoRetryAfter = 0
-	Library:Notify({ Title = "Cache Cleared", Description = "Position cache, TT, and API cooldowns reset.", Time = 2.5 })
-	if triggerRecalc then
-		triggerRecalc(true)
-	end
-end)
-
--- Tab 2: Settings
-local MenuGroup = Tabs.Settings:AddGroupbox({
-	Side = "Left",
-	Name = "Menu & Advanced",
-	IconName = "sliders-horizontal",
-})
-
-MenuGroup:AddLabel("Menu Keybind"):AddKeyPicker("MenuKeybind", {
-	Default = "RightShift",
-	NoUI = true,
-	Text = "Menu Keybind",
-})
-
-MenuGroup:AddToggle("AutoReloadOnTeleport", {
-	Text = "Auto-Reload on Teleport",
-	Default = true,
-	Tooltip = "Automatically re-queues BeverlyHub via queue_on_teleport when RoChess teleports into a cross-server match.",
-})
-
-MenuGroup:AddSlider("LuauDepth", {
-	Text = "Offline Luau Depth",
-	Default = 6,
-	Min = 3,
-	Max = 8,
-	Rounding = 0,
-	Suffix = " ply",
-	Tooltip = "Maximum search depth for the built-in offline Luau fallback engine.",
-})
-
-MenuGroup:AddInput("VpsApiUrl", {
-	Text = "Stockfish VPS URL",
-	Default = CONFIG.VpsApiUrl,
-	Placeholder = "http://your-vps:8765 or tunnel URL",
-	ClearTextOnFocus = false,
-	Finished = true,
-	Tooltip = "Self-hosted Stockfish 19 HTTP endpoint (clear to use stockfish.online directly).",
-})
-
-MenuGroup:AddInput("LocalWsUrl", {
-	Text = "Local Bridge URL",
-	Default = "ws://127.0.0.1:8765",
-	Placeholder = "ws://127.0.0.1:8765",
-	ClearTextOnFocus = false,
-	Finished = true,
-	Tooltip = "WebSocket endpoint used when Engine is set to Local Bridge.",
-})
-
-MenuGroup:AddDivider("Smart Delay Pacing")
-
-MenuGroup:AddToggle("AutoAdapt", {
-	Text = "Auto-Adapt Strength",
-	Default = true,
-	Tooltip = "Dynamically escalates Play Style (+1 tier vs sharp opponents or eval <= -0.6; straight to Full vs Suspect/Engine/Turbo or eval <= -1.5) and smoothly eases back when comfortably winning (+2.0+).",
-})
-
-MenuGroup:AddToggle("SmartDelay", {
-	Text = "Smart Phase Delay",
-	Default = true,
-	Tooltip = "Fast moves in opening, forced tactics, recaptures, and endgames; TC-scaled randomized delay in middlegame.",
-})
-
-MenuGroup:AddSlider("FastOpeningMoves", {
-	Text = "Fast Opening",
-	Default = 5,
-	Min = 0,
-	Max = 12,
-	Rounding = 0,
-	Suffix = " moves",
-	Compact = true,
-	Tooltip = "First N full moves play quickly (~0.25–0.85s) like opening theory.",
-})
-
-MenuGroup:AddSlider("EndgamePieces", {
-	Text = "Endgame Speedup",
-	Default = 10,
-	Min = 4,
-	Max = 18,
-	Rounding = 0,
-	Suffix = " pcs",
-	Compact = true,
-	Tooltip = "Automatically speed up Auto Play once total pieces remaining on the board drop to <= N.",
-})
-
-MenuGroup:AddSlider("MaxClockLead", {
-	Text = "Max Clock Lead",
-	Default = 30,
-	Min = 0,
-	Max = 90,
-	Rounding = 0,
-	Suffix = "s",
-	Compact = true,
-	Tooltip = "Caps how far ahead your clock stays vs your opponent (0 = off). Automatically skipped in Bullet, openings, forced moves, recaptures, Suspect, or Turbo.",
-})
-
-MenuGroup:AddDivider()
-
-MenuGroup:AddButton({
-	Text = "Unload BeverlyHub",
-	Risky = true,
-	Func = function()
-		if cleanup then
-			cleanup()
-		end
-	end,
-})
-
--- Tab 2: Auto-Farm Elo (wrapped in do..end so zero extra top-level locals are consumed)
+-- // ENGINE -> BOARD ASSIST \\ --
+local modAssist = Tabs.Main:AddSubTab("Assist", "compass", "Move suggestions and board visuals")
 do
-	local FarmLeft = Tabs.Farm:AddGroupbox({
+	local AssistBox = modAssist:AddGroupbox({
 		Side = "Left",
-		Name = "Elo Auto-Farm",
-		IconName = "trending-up",
+		Name = "Board Assist",
+		IconName = "compass",
 	})
 
-	FarmLeft:AddToggle("AutoFarm", {
+	AssistBox:AddToggle("BoardAssist", {
+		Text = "Enable Assist",
+		Default = true,
+		Tooltip = "Shows move suggestions and evaluation on the board",
+	}):AddKeyPicker("AssistKey", {
+		Default = "G",
+		Mode = "Toggle",
+		SyncToggleState = true,
+		Text = "Board Assist",
+	}):AddColorPicker("ArrowColor", {
+		Default = Color3.fromRGB(232, 121, 155),
+		Title = "Arrow Color",
+	})
+
+	AssistBox:AddDropdown("VisualLayers", {
+		Text = "Visuals",
+		Multi = true,
+		Values = { "Best Move Arrow", "Opponent Ponder", "Square Highlights", "Eval Bar", "Engine Badge", "Dynamic Mode Colors" },
+		Default = { "Best Move Arrow", "Opponent Ponder", "Square Highlights", "Eval Bar", "Engine Badge", "Dynamic Mode Colors" },
+		Tooltip = "Which visual guides appear over the board",
+	})
+
+	AssistBox:AddDropdown("EngineMode", {
+		Text = "Engine",
+		Values = {
+			Hybrid = "Hybrid (VPS / Cloud / Luau)",
+			Stockfish = "Stockfish 19 VPS / Cloud",
+			Luau = "Offline Luau (~2000 Elo)",
+			LocalWS = "Local Bridge (WS)",
+		},
+		Default = "Hybrid",
+		Tooltip = "Hybrid tries the VPS, then Cloud, then Offline Luau under 8s",
+	})
+
+	AssistBox:AddSlider("StockfishDepth", {
+		Text = "Search Depth",
+		Default = 15,
+		Min = 8,
+		Max = 18,
+		Rounding = 0,
+		Suffix = " ply",
+		Tooltip = "The VPS supports 18 ply; the cloud fallback clamps to 15",
+	})
+
+	local AnalysisBox = modAssist:AddGroupbox({
+		Side = "Right",
+		Name = "Live Analysis",
+		IconName = "activity",
+	})
+
+	AnalysisBox:AddLabel("MatchLabel", { Text = "Match: Idle", DoesWrap = false })
+	AnalysisBox:AddLabel("EngineLabel", { Text = "Active Engine: Idle", DoesWrap = false })
+	AnalysisBox:AddLabel("OpponentLabel", { Text = "Opponent: --", DoesWrap = false })
+	AnalysisBox:AddLabel("BestMoveLabel", { Text = "Best Move: --", DoesWrap = false })
+	AnalysisBox:AddLabel("EvalLabel", { Text = "Eval: 0.00 / Ready", DoesWrap = false })
+	AnalysisBox:AddLabel("LineLabel", { Text = "Line: --", DoesWrap = true })
+
+	AnalysisBox:AddDropdown("PlayStyle", {
+		Text = "Play Style",
+		Values = {
+			GM = "GM (~2600, balanced)",
+			SuperGM = "Super-GM (~2850, sharp)",
+			Master = "Master (~2350, casual)",
+			Full = "Full Engine (~3500, PV1)",
+		},
+		Default = "GM",
+		Tooltip = "MultiPV variety from the VPS, adapted to the opponent's strength",
+	})
+
+	AnalysisBox:AddToggle("AntiEngineTurbo", {
+		Text = "Anti-Engine Turbo",
+		Default = true,
+		Tooltip = "Spots engine opponents by Stockfish agreement and cadence, then prefetches replies",
+	})
+	AnalysisBox:AddToggle("PauseTurboOnSpectate", {
+		Text = "Pause Turbo on Spectate",
+		Default = true,
+		Tooltip = "Pauses turbo while anyone spectates, resumes when they leave",
+	})
+	AnalysisBox:AddToggle("OnlyMyTurn", {
+		Text = "My Turn Only",
+		Default = true,
+		Tooltip = "Hides arrows while the opponent thinks; ponder still prefetches",
+	})
+end
+
+-- // ENGINE -> AUTOMATION \\ --
+local modAuto = Tabs.Main:AddSubTab("Automation", "bot", "Auto play, queue and pacing")
+do
+	local AutoBox = modAuto:AddGroupbox({ Side = "Left", Name = "Auto Play", IconName = "bot" })
+	local QueueBox = modAuto:AddGroupbox({ Side = "Right", Name = "Match Queue", IconName = "users" })
+
+	AutoBox:AddToggle("AutoPlay", {
+		Text = "Auto Play",
+		Default = false,
+		Risky = true,
+		Tooltip = "Plays the best move with simulated mouse input and verified retry",
+	})
+	AutoBox:AddSlider("AutoDelayMin", {
+		Text = "Min Delay",
+		Default = 1.0,
+		Min = 0.2,
+		Max = 5.0,
+		Rounding = 1,
+		Suffix = "s",
+		Compact = true,
+		Tooltip = "Minimum random delay before a move",
+	})
+	AutoBox:AddSlider("AutoDelayMax", {
+		Text = "Max Delay",
+		Default = 5.0,
+		Min = 0.5,
+		Max = 10.0,
+		Rounding = 1,
+		Suffix = "s",
+		Compact = true,
+		Tooltip = "Maximum random delay before a move",
+	})
+	AutoBox:AddToggle("AutoNextPuzzle", {
+		Text = "Auto Next Puzzle",
+		Default = false,
+		Tooltip = "Clicks Next with a short pause once a puzzle is done",
+	})
+
+	QueueBox:AddToggle("AutoFindMatch", {
+		Text = "Auto Find Match",
+		Default = false,
+		Tooltip = "Queues a new match when idle or after a game; pauses during tournaments",
+	})
+	QueueBox:AddDropdown("AutoFindTc", {
+		Text = "Queue Time Control",
+		Values = {
+			Selected = "Current Selected",
+			["1+0"] = "Bullet 1 min",
+			["1+1"] = "Bullet 1 | 1",
+			["2+1"] = "Bullet 2 | 1",
+			["3+0"] = "Blitz 3 min",
+			["3+2"] = "Blitz 3 | 2",
+			["5+0"] = "Blitz 5 min",
+			["10+0"] = "Rapid 10 min",
+			["15+10"] = "Rapid 15 | 10",
+			["30+0"] = "Rapid 30 min",
+		},
+		Default = "Selected",
+		Tooltip = "Time control used by Auto Find Match",
+	})
+end
+
+-- // ENGINE -> ANALYSIS \\ --
+local modAnalysis = Tabs.Main:AddSubTab("Analysis", "bar-chart-2", "Cache, cooldowns and recalculation")
+do
+	local CalcBox = modAnalysis:AddGroupbox({ Side = "Left", Name = "Recalculate", IconName = "refresh-cw" })
+	CalcBox:AddButton("Recalculate", function()
+		syncConfigFromUI()
+		ClientCtx.VpsCooldownUntil = 0
+		ClientCtx.VpsFailStreak = 0
+		ClientCtx.SfCooldownUntil = 0
+		ClientCtx.SfFailStreak = 0
+		ClientCtx.AutoGen += 1
+		ClientCtx.AutoPending = false
+		ClientCtx.LastAutoKey = ""
+		ClientCtx.AutoRetryAfter = 0
+		cancelPrefetchState()
+		local app = ClientCtx.App
+		local sess = app and app.session
+		if sess and sess.engine then
+			local eng = (sess.kind == "analysis" or sess.kind == "review") and sess:engineAt(sess.viewPly) or sess.engine
+			if eng and type(eng.getFen) == "function" then
+				local okF, fStr = pcall(eng.getFen, eng)
+				if okF and type(fStr) == "string" then
+					local f4 = fen4Key(fStr)
+					ClientCtx.Cache[f4 .. "|sf"] = nil
+					ClientCtx.Cache[f4 .. "|sf2"] = nil
+					ClientCtx.Cache[f4 .. "|sf3"] = nil
+					ClientCtx.Cache[f4 .. "|luau"] = nil
+				end
+			end
+		end
+		if triggerRecalc then
+			triggerRecalc(true)
+		end
+	end):AddButton("Clear Cache", function()
+		table.clear(ClientCtx.Cache)
+		table.clear(ClientCtx.CacheOrder)
+		PureChess.clearTT()
+		cancelPrefetchState()
+		ClientCtx.VpsCooldownUntil = 0
+		ClientCtx.VpsFailStreak = 0
+		ClientCtx.SfCooldownUntil = 0
+		ClientCtx.SfFailStreak = 0
+		ClientCtx.AutoGen += 1
+		ClientCtx.AutoPending = false
+		ClientCtx.LastAutoKey = ""
+		ClientCtx.AutoRetryAfter = 0
+		Library:Notify({ Title = "Cache Cleared", Description = "Position cache, TT and API cooldowns reset.", Time = 2.5 })
+		if triggerRecalc then
+			triggerRecalc(true)
+		end
+	end)
+end
+
+-- // AUTO-FARM \\ --
+do
+	local farmTab = Tabs.Farm:AddSubTab("Elo", "trending-up", "Elo farm, loss shaping and limits")
+	local FarmMain = farmTab:AddGroupbox({ Side = "Left",  Name = "Elo Auto-Farm", IconName = "trending-up" })
+	local FarmLimits = farmTab:AddGroupbox({ Side = "Right", Name = "Limits",       IconName = "gauge" })
+
+	FarmMain:AddToggle("AutoFarm", {
 		Text = "Enable Auto-Farm Elo",
 		Default = false,
 		Risky = true,
-		Tooltip = "Automatically plays rated matches, tracks Elo across server teleports, and mixes in safe controlled losses so win streaks stay natural.",
+		Tooltip = "Plays rated matches, tracks Elo across teleports and mixes in controlled losses",
 	})
-
-	FarmLeft:AddDropdown("FarmLossMode", {
+	FarmMain:AddDropdown("FarmLossMode", {
 		Text = "Loss Style",
 		Values = {
-			BlunderResign = "Blunder + Resign (Natural)",
+			BlunderResign = "Blunder + Resign (natural)",
 			PlayWeak = "Play Weak (~900 Elo)",
-			LateResign = "Late Resign (Move 16-24)",
+			LateResign = "Late Resign (move 16-24)",
 		},
 		Default = "BlunderResign",
-		Tooltip = "How a scheduled controlled loss is played once your +Elo cycle target is reached.",
+		Tooltip = "How a controlled loss is shaped",
 	})
-
-	FarmLeft:AddSlider("FarmLossAfterElo", {
-		Text = "Loss After +Elo",
-		Default = 45,
+	FarmLimits:AddSlider("FarmLossAfterElo", {
+		Text = "Loss After Wins",
+		Default = 60,
 		Min = 20,
 		Max = 150,
 		Rounding = 0,
-		Suffix = " Elo",
 		Compact = true,
-		Tooltip = "Schedule 1 controlled loss after earning roughly +N Elo (+-20% random jitter). Real losses reset the counter automatically.",
+		Tooltip = "Insert a controlled loss after this many straight wins",
 	})
-
-	FarmLeft:AddSlider("FarmStopAtElo", {
-		Text = "Stop At Target Elo",
+	FarmLimits:AddSlider("FarmStopAtElo", {
+		Text = "Stop At Elo",
 		Default = 0,
 		Min = 0,
 		Max = 3000,
 		Rounding = 0,
-		Suffix = " Elo",
 		Compact = true,
-		Tooltip = "Automatically stop Auto-Farm when your rating reaches this value (0 = no limit).",
+		Tooltip = "Stop farming at this Elo (0 = never)",
 	})
-
-	FarmLeft:AddDivider("AFK Pacing & Protection")
-
-	FarmLeft:AddToggle("FarmHumanBreather", {
-		Text = "Human Breather (20-45s)",
+	FarmLimits:AddToggle("FarmHumanBreather", {
+		Text = "Human Breather",
 		Default = true,
-		Tooltip = "Takes a natural 20-45s break every 5-8 games and varies inter-game queue wait (3-9s).",
+		Tooltip = "Insert short idle gaps between matches",
 	})
-
-	FarmLeft:AddToggle("FarmKeepPositive", {
-		Text = "Anti-Rungkat Guard",
+	FarmLimits:AddToggle("FarmKeepPositive", {
+		Text = "Keep Positive Score",
 		Default = true,
-		Tooltip = "Defers any scheduled loss if opponent is much lower rated or expected Elo loss would exceed 40% of cycle profit (guarantees net-positive Elo).",
+		Tooltip = "Never let the shaped record drop below positive",
 	})
-
-	local FarmRight = Tabs.Farm:AddGroupbox({
-		Side = "Right",
-		Name = "Farm Session",
-		IconName = "activity",
-	})
-
-	FarmRight:AddLabel("FarmStatusLabel", { Text = "Status: Standby", DoesWrap = false })
-	FarmRight:AddLabel("FarmRatingLabel", { Text = "Rating: -- (Net +0 Elo)", DoesWrap = false })
-	FarmRight:AddLabel("FarmRecordLabel", { Text = "Record: 0W · 0L · 0D (0 Ctrl)", DoesWrap = false })
-	FarmRight:AddLabel("FarmCycleLabel", { Text = "Loss Cycle: +0 / ~45 Elo", DoesWrap = false })
-	FarmRight:AddLabel("FarmGuardLabel", { Text = "Guard: Ready", DoesWrap = true })
-
-	FarmRight:AddDivider("Actions")
-
-	FarmRight:AddButton("Reset Farm Stats", function()
-		if Farm.resetStats then
-			Farm.resetStats()
-		end
-	end):AddButton("Disarm Throw", function()
-		if Farm.disarmThrow then
-			Farm.disarmThrow("Manual disarm")
-		end
-	end)
 end
 
-Library.ToggleKeybind = Options.MenuKeybind
+-- // SETTINGS -> GENERAL \\ --
+do
+	local tabGeneral = Tabs.Settings:AddSubTab("General", "sliders-horizontal", "Menu bind, engine tuning and unload")
+	local MenuGroup = tabGeneral:AddGroupbox({
+		Side = "Left",
+		Name = "Menu & Engine",
+		IconName = "sliders-horizontal",
+	})
+	local PaceGroup = tabGeneral:AddGroupbox({
+		Side = "Right",
+		Name = "Smart Delay",
+		IconName = "clock",
+	})
 
--- Hook UI callbacks (debounced with 1-frame coalescing so SaveManager autoload never triggers HTTP storms)
-Toggles.BoardAssist:OnChanged(function()
-	syncConfigFromUI()
-	scheduleRecalc()
-end)
-Options.ArrowColor:OnChanged(syncConfigFromUI)
-Options.VisualLayers:OnChanged(syncConfigFromUI)
-Options.EngineMode:OnChanged(function()
-	syncConfigFromUI()
-	scheduleRecalc()
-end)
-Options.PlayStyle:OnChanged(function()
-	STATE.Opp.adaptTier = nil
-	STATE.Opp.lastAdaptPly = -1
-	syncConfigFromUI()
-	scheduleRecalc()
-end)
-Toggles.AutoAdapt:OnChanged(function()
-	syncConfigFromUI()
-	if not CONFIG.AutoAdapt then
-		STATE.Opp.adaptTier = nil
-		STATE.Opp.lastAdaptPly = -1
-	end
-	scheduleRecalc()
-end)
-Options.StockfishDepth:OnChanged(function()
-	syncConfigFromUI()
-	scheduleRecalc()
-end)
-Options.LuauDepth:OnChanged(function()
-	syncConfigFromUI()
-	if CONFIG.EngineMode == "Luau" then
-		scheduleRecalc()
-	end
-end)
-Options.VpsApiUrl:OnChanged(function()
-	syncConfigFromUI()
-	STATE.VpsCooldownUntil = 0
-	STATE.VpsFailStreak = 0
-	scheduleRecalc()
-end)
-Options.LocalWsUrl:OnChanged(syncConfigFromUI)
-Toggles.OnlyMyTurn:OnChanged(function()
-	syncConfigFromUI()
-	scheduleRecalc()
-end)
-Toggles.AntiEngineTurbo:OnChanged(function()
-	syncConfigFromUI()
-	if not CONFIG.AntiEngineTurbo then
-		STATE.Opp.turboActive = false
-		STATE.Opp.turboReason = nil
-		STATE.Opp.spectatorPaused = false
-		STATE.Opp.suspect = false
-		cancelPrefetchState()
-	end
-	scheduleRecalc()
-end)
-Toggles.PauseTurboOnSpectate:OnChanged(function()
-	syncConfigFromUI()
-	if STATE.App and STATE.App.session then
-		scheduleRecalc()
-	end
-end)
-Toggles.AutoNextPuzzle:OnChanged(function(val)
-	syncConfigFromUI()
-	if val then
-		STATE.PuzzleNextClickAt = 0
-	end
-end)
-Toggles.AutoPlay:OnChanged(function(val)
-	syncConfigFromUI()
-	if val then
-		STATE.LastAutoKey = ""
-		STATE.AutoRetryAfter = 0
-		if STATE.App and STATE.App.session then
-			if STATE.CurrentResult then
-				performSafeAutoMove(STATE.App.session, STATE.CurrentResult, STATE.LastKey)
-			else
-				scheduleRecalc()
+	MenuGroup:AddLabel("Menu Keybind"):AddKeyPicker("MenuKeybind", {
+		Default = "RightShift",
+		NoUI = true,
+		Text = "Menu Keybind",
+	})
+	MenuGroup:AddToggle("AutoReloadOnTeleport", {
+		Text = "Auto-Reload on Teleport",
+		Default = true,
+		Tooltip = "Re-queues the hub through queue_on_teleport on cross-server matches",
+	})
+	MenuGroup:AddSlider("LuauDepth", {
+		Text = "Offline Luau Depth",
+		Default = 6,
+		Min = 3,
+		Max = 8,
+		Rounding = 0,
+		Suffix = " ply",
+		Tooltip = "Maximum depth for the offline fallback engine",
+	})
+	MenuGroup:AddInput("VpsApiUrl", {
+		Text = "Stockfish VPS URL",
+		Default = CONFIG.VpsApiUrl,
+		Placeholder = "http://your-vps:8765",
+		ClearTextOnFocus = false,
+		Finished = true,
+		Tooltip = "Self-hosted Stockfish endpoint; clear to use the cloud",
+	})
+	MenuGroup:AddInput("LocalWsUrl", {
+		Text = "Local Bridge URL",
+		Default = "ws://127.0.0.1:8765",
+		Placeholder = "ws://127.0.0.1:8765",
+		ClearTextOnFocus = false,
+		Finished = true,
+		Tooltip = "WebSocket endpoint for the Local Bridge engine",
+	})
+	MenuGroup:AddButton({
+		Text = "Unload BeverlyHub",
+		Risky = true,
+		Func = function()
+			if cleanup then
+				cleanup()
 			end
-		end
-	else
-		STATE.AutoGen += 1
-		STATE.AutoPending = false
-		STATE.AutoExpectedWait = 0
-	end
-end)
-Options.AutoDelayMin:OnChanged(syncConfigFromUI)
-Options.AutoDelayMax:OnChanged(syncConfigFromUI)
-Toggles.SmartDelay:OnChanged(syncConfigFromUI)
-Options.FastOpeningMoves:OnChanged(syncConfigFromUI)
-Options.EndgamePieces:OnChanged(syncConfigFromUI)
-Options.MaxClockLead:OnChanged(syncConfigFromUI)
-Toggles.AutoFindMatch:OnChanged(function(val)
-	syncConfigFromUI()
-	if val then
-		STATE.AutoFindLastQueueAt = 0
-	end
-end)
-Options.AutoFindTc:OnChanged(syncConfigFromUI)
-Toggles.AutoReloadOnTeleport:OnChanged(syncConfigFromUI)
-Toggles.AutoFarm:OnChanged(function(val)
-	syncConfigFromUI()
-	if val then
-		local enabledAny = false
-		if Toggles.AutoPlay and not Toggles.AutoPlay.Value then
-			STATE.Farm.autoEnabledAutoPlay = true
-			Toggles.AutoPlay:SetValue(true)
-			enabledAny = true
-		end
-		if Toggles.AutoFindMatch and not Toggles.AutoFindMatch.Value then
-			STATE.Farm.autoEnabledAutoFind = true
-			Toggles.AutoFindMatch:SetValue(true)
-			enabledAny = true
-		end
-		STATE.Farm.idleSince = os.clock()
-		if Farm.refreshUi then Farm.refreshUi(STATE.App, STATE.App and STATE.App.session) end
-		if Farm.saveState then Farm.saveState(false) end
-		if enabledAny then
-			pcall(function()
-				Library:Notify({
-					Title = "Auto-Farm Elo Enabled",
-					Description = "Auto Play & Auto Find Match turned ON automatically with Anti-Rungkat protection.",
-					Time = 3.5,
-				})
-			end)
-		end
-	else
-		if Farm.disarmThrow then
-			Farm.disarmThrow("Auto-Farm disabled")
-		end
-		STATE.Farm.breakUntil = 0
-		if Farm.clearResume then
-			Farm.clearResume()
-		end
-		if Farm.refreshUi then Farm.refreshUi(STATE.App, STATE.App and STATE.App.session) end
-	end
-end)
-Options.FarmLossMode:OnChanged(function()
-	syncConfigFromUI()
-	if Farm.refreshUi then Farm.refreshUi(STATE.App, STATE.App and STATE.App.session) end
-end)
-Options.FarmLossAfterElo:OnChanged(function()
-	syncConfigFromUI()
-	if Farm.onLossTargetChanged then Farm.onLossTargetChanged() end
-	if Farm.refreshUi then Farm.refreshUi(STATE.App, STATE.App and STATE.App.session) end
-end)
-Options.FarmStopAtElo:OnChanged(function()
-	syncConfigFromUI()
-	if Farm.refreshUi then Farm.refreshUi(STATE.App, STATE.App and STATE.App.session) end
-end)
-Toggles.FarmHumanBreather:OnChanged(syncConfigFromUI)
-Toggles.FarmKeepPositive:OnChanged(syncConfigFromUI)
+		end,
+	})
 
--- ThemeManager & SaveManager
-if ThemeManager and SaveManager then
-	pcall(function()
-		ThemeManager:SetLibrary(Library)
-		SaveManager:SetLibrary(Library)
-		SaveManager:IgnoreThemeSettings()
-		SaveManager:SetIgnoreIndexes({ "MenuKeybind", "VpsApiUrl" })
-		if type(SaveManager.SetLoadingOrder) == "function" then
-			SaveManager:SetLoadingOrder(true, { "Input", "Dropdown", "Slider", "ColorPicker", "KeyPicker", "Toggle" })
-		end
-		ThemeManager:SetFolder("BeverlyHub")
-		SaveManager:SetFolder("BeverlyHub/RoChess")
-		SaveManager:BuildConfigSection(Tabs.Settings)
-		ThemeManager:ApplyToTab(Tabs.Settings)
-		SaveManager:LoadAutoloadConfig()
-	end)
+	PaceGroup:AddToggle("AutoAdapt", {
+		Text = "Auto-Adapt Strength",
+		Default = true,
+		Tooltip = "Raises the tier against sharp opponents and eases back when comfortably winning",
+	})
+	PaceGroup:AddToggle("SmartDelay", {
+		Text = "Smart Phase Delay",
+		Default = true,
+		Tooltip = "Fast in the opening, forced moves and endgames; randomised in the middlegame",
+	})
+	PaceGroup:AddSlider("FastOpeningMoves", {
+		Text = "Fast Opening",
+		Default = 5,
+		Min = 0,
+		Max = 12,
+		Rounding = 0,
+		Suffix = " moves",
+		Compact = true,
+		Tooltip = "First N full moves play quickly",
+	})
+	PaceGroup:AddSlider("EndgamePieces", {
+		Text = "Endgame Speedup",
+		Default = 10,
+		Min = 4,
+		Max = 18,
+		Rounding = 0,
+		Suffix = " pcs",
+		Compact = true,
+		Tooltip = "Speeds up once this few pieces remain",
+	})
+	PaceGroup:AddSlider("MaxClockLead", {
+		Text = "Max Clock Lead",
+		Default = 30,
+		Min = 0,
+		Max = 90,
+		Rounding = 0,
+		Suffix = "s",
+		Compact = true,
+		Tooltip = "Caps the clock advantage (0 = off); skipped in bullet and forced lines",
+	})
+end
+
+-- // SETTINGS -> THEMES & CONFIGS \\ --
+do
+	local tabCfg = Tabs.Settings:AddSubTab("Themes & Configs", "palette", "Themes and saved profiles")
+	if ThemeManager and SaveManager then
+		pcall(function()
+			ThemeManager:SetLibrary(Library)
+			SaveManager:SetLibrary(Library)
+			SaveManager:IgnoreThemeSettings()
+			SaveManager:SetIgnoreIndexes({ "MenuKeybind", "VpsApiUrl" })
+			if type(SaveManager.SetLoadingOrder) == "function" then
+				SaveManager:SetLoadingOrder(true, { "Input", "Dropdown", "Slider", "ColorPicker", "KeyPicker", "Toggle" })
+			end
+			ThemeManager:SetFolder("Fluffy")
+			SaveManager:SetFolder("Fluffy/RoChess")
+			SaveManager:BuildConfigSection(tabCfg, "folder-cog")
+			ThemeManager:ApplyToTab(tabCfg, "palette")
+			SaveManager:LoadAutoloadConfig()
+		end)
+	end
 end
 
 syncConfigFromUI()
 
--- ============================================================================
 -- 6. SAFE AUTO-PLAY VIA REAL VIRTUAL INPUT CLICKS (PASSES u152, fromInput() & bl=0)
 -- ============================================================================
 -- Track Roblox window focus so AutoPlay NEVER clicks while alt-tabbed (Layer-5 bl focus safety)
 trackConn(UserInputService.WindowFocusReleased:Connect(function()
-	STATE.WindowFocused = false
+	ClientCtx.WindowFocused = false
 end))
 trackConn(UserInputService.WindowFocused:Connect(function()
-	STATE.WindowFocused = true
+	ClientCtx.WindowFocused = true
 end))
 
 local function getSessionPly(sess)
@@ -4688,7 +4587,7 @@ local function getSessionPly(sess)
 end
 
 local function isSafeToSendInput()
-	if not STATE.WindowFocused then
+	if not ClientCtx.WindowFocused then
 		return false, "Focus"
 	end
 	if HUD.dragging then
@@ -4749,12 +4648,12 @@ local function ensureBoardUnoccluded(pFrom, pTo, inset)
 	end)
 	if mf then
 		local waitHideUntil = os.clock() + 0.36
-		while mf.Visible and STATE.Alive and os.clock() < waitHideUntil do
+		while mf.Visible and ClientCtx.Alive and os.clock() < waitHideUntil do
 			task.wait(0.02)
 		end
 	end
-	if not STATE.MenuAutoHiddenNotified then
-		STATE.MenuAutoHiddenNotified = true
+	if not ClientCtx.MenuAutoHiddenNotified then
+		ClientCtx.MenuAutoHiddenNotified = true
 		pcall(function()
 			Library:Notify({
 				Title = "Menu Auto-Hidden",
@@ -4805,14 +4704,14 @@ end
 
 local function computeSmartAutoDelay(session, res)
 	local kind = session.kind
-	local isFarmThrow = (CONFIG.AutoFarm and STATE.Farm.throwArmed == true and (STATE.Farm.phase == "blunder" or STATE.Farm.phase == "weak"))
-	local turbo = (not isFarmThrow) and CONFIG.AntiEngineTurbo and STATE.Opp.turboActive and kind == "online"
-	local suspect = (not isFarmThrow) and CONFIG.AntiEngineTurbo and STATE.Opp.suspect and kind == "online"
+	local isFarmThrow = (CONFIG.AutoFarm and ClientCtx.Farm.throwArmed == true and (ClientCtx.Farm.phase == "blunder" or ClientCtx.Farm.phase == "weak"))
+	local turbo = (not isFarmThrow) and CONFIG.AntiEngineTurbo and ClientCtx.Opp.turboActive and kind == "online"
+	local suspect = (not isFarmThrow) and CONFIG.AntiEngineTurbo and ClientCtx.Opp.suspect and kind == "online"
 	local lo = math.min(CONFIG.AutoDelayMin or 1.0, CONFIG.AutoDelayMax or 5.0)
 	local hi = math.max(CONFIG.AutoDelayMin or 1.0, CONFIG.AutoDelayMax or 5.0)
 	local msLeft = (kind == "online" and session.myColor) and getLiveClockMs(session, session.myColor) or nil
 	local oppMsLeft = (kind == "online" and session.myColor) and getLiveClockMs(session, -session.myColor) or nil
-	local baseMs = (kind == "online") and STATE.Opp.baseMs or nil
+	local baseMs = (kind == "online") and ClientCtx.Opp.baseMs or nil
 	local isBullet = (baseMs ~= nil and baseMs <= 120000)
 
 	if isFarmThrow then
@@ -4825,7 +4724,7 @@ local function computeSmartAutoDelay(session, res)
 		elseif msLeft and msLeft < 30000 then
 			t = math.min(t, 1.10)
 		end
-		return t, (STATE.Farm.phase == "weak") and "Farm Weak" or "Farm Blunder"
+		return t, (ClientCtx.Farm.phase == "weak") and "Farm Weak" or "Farm Blunder"
 	end
 
 	if turbo then
@@ -4953,7 +4852,7 @@ local function computeSmartAutoDelay(session, res)
 		and not isOpening
 		and not isForcedMate
 		and not suspect
-		and not (STATE.Opp.engineDetected and not STATE.Opp.spectatorPaused)
+		and not (ClientCtx.Opp.engineDetected and not ClientCtx.Opp.spectatorPaused)
 	then
 		local mySec = msLeft / 1000
 		local oppSec = oppMsLeft / 1000
@@ -4980,14 +4879,93 @@ local function computeSmartAutoDelay(session, res)
 	return target, phaseTag
 end
 
+local function findPromoChoiceButton(col, desiredPromo, pToScreen, inset)
+	if not col then
+		return nil
+	end
+	local promoId = (desiredPromo and desiredPromo ~= 0) and desiredPromo or 5
+	local byId = col:FindFirstChild("Choice" .. tostring(promoId))
+	if byId and byId:IsA("GuiObject") and byId.Visible then
+		return byId
+	end
+
+	local buttons = {}
+	for _, child in ipairs(col:GetChildren()) do
+		if child:IsA("GuiObject") and child.Visible and child.Name ~= "Cancel" and child.AbsoluteSize.X > 4 and child.AbsoluteSize.Y > 4 then
+			local center = child.AbsolutePosition + inset + child.AbsoluteSize * 0.5
+			local dist = pToScreen and (center - pToScreen).Magnitude or 0
+			table.insert(buttons, { obj = child, dist = dist })
+		end
+	end
+	if #buttons == 0 then
+		return nil
+	end
+	table.sort(buttons, function(a, b)
+		return a.dist < b.dist
+	end)
+
+	-- Live BoardView order from pTo inward: { 5 (Queen), 2 (Knight), 4 (Rook), 3 (Bishop) }
+	local promoRank = { [5] = 1, [2] = 2, [4] = 3, [3] = 4 }
+	local idx = math.clamp(promoRank[promoId] or 1, 1, #buttons)
+	return buttons[idx].obj
+end
+
+local function waitPromoButtonReady(btn, sqPx, maxWaitSec, checkAbortFn)
+	local deadline = os.clock() + (maxWaitSec or 0.26)
+	local minSz = math.max(12, (sqPx or 40) * 0.72)
+	while os.clock() < deadline do
+		if checkAbortFn and checkAbortFn() then
+			return false
+		end
+		if not btn or not btn.Parent or not btn.Visible then
+			return false
+		end
+		local popScale = btn:FindFirstChild("PopScale")
+		local scaleOk = (not popScale) or (not popScale:IsA("UIScale")) or (popScale.Scale >= 0.85)
+		if scaleOk and btn.AbsoluteSize.X >= minSz and btn.AbsoluteSize.Y >= minSz then
+			return true
+		end
+		task.wait(0.02)
+	end
+	return btn ~= nil and btn.Parent ~= nil and btn.Visible
+end
+
+local function clickPromoChoice(btn, sqPx, fastClick, checkAbortFn)
+	if not btn or not btn.Parent or not isSafeToSendInput() then
+		return false
+	end
+	if not waitPromoButtonReady(btn, sqPx, 0.26, checkAbortFn) then
+		return false
+	end
+	if not btn.Parent or not isSafeToSendInput() then
+		return false
+	end
+	local pInset = GuiService:GetGuiInset()
+	local pj = math.min(btn.AbsoluteSize.X, btn.AbsoluteSize.Y) * 0.12
+	local pc = btn.AbsolutePosition + pInset + btn.AbsoluteSize * 0.5
+	ensureBoardUnoccluded(pc, pc, pInset)
+	if isPointOverBadge(pc, pInset) and HUD.root then
+		HUD.tempHiddenForClick = true
+		HUD.root.Visible = false
+		pcall(function() RunService.RenderStepped:Wait() end)
+	end
+	local ok = sendSafeClick(
+		pc.X + (math.random() * 2 - 1) * pj,
+		pc.Y + (math.random() * 2 - 1) * pj,
+		fastClick
+	)
+	HUD.tempHiddenForClick = false
+	return ok
+end
+
 performSafeAutoMove = function(session, res, expectedKey)
-	if STATE.AutoPending or not CONFIG.AutoPlay or not STATE.Alive then
+	if ClientCtx.AutoPending or not CONFIG.AutoPlay or not ClientCtx.Alive then
 		return
 	end
-	if STATE.Farm.resignPending or STATE.Farm.phase == "resigning" then
+	if ClientCtx.Farm.resignPending or ClientCtx.Farm.phase == "resigning" then
 		return
 	end
-	if os.clock() < (STATE.AutoRetryAfter or 0) then
+	if os.clock() < (ClientCtx.AutoRetryAfter or 0) then
 		return
 	end
 	if not session or session.over or not session:isMyTurn() then
@@ -4997,8 +4975,11 @@ performSafeAutoMove = function(session, res, expectedKey)
 	if kind ~= "online" and kind ~= "bot" and kind ~= "puzzle" and kind ~= "rush" and kind ~= "tutorial" then
 		return
 	end
-	local app = STATE.App
-	local board = app and app.board or STATE.Board
+	if kind == "puzzle" and CONFIG.AutoNextPuzzle and session.pz and (session.pz.done or session.pz.missed or session.pz.wrong or session.pz.msg == "wrong") then
+		return
+	end
+	local app = ClientCtx.App
+	local board = app and app.board or ClientCtx.Board
 	if not board or not board.frame or not board.frame.Visible or not board.interactive or board.frame.AbsoluteSize.X < 80 then
 		return
 	end
@@ -5012,18 +4993,18 @@ performSafeAutoMove = function(session, res, expectedKey)
 		return
 	end
 
-	STATE.AutoGen += 1
-	local myAutoGen = STATE.AutoGen
-	STATE.AutoPending = true
-	STATE.AutoPendingAt = os.clock()
-	STATE.LastAutoKey = expectedKey
+	ClientCtx.AutoGen += 1
+	local myAutoGen = ClientCtx.AutoGen
+	ClientCtx.AutoPending = true
+	ClientCtx.AutoPendingAt = os.clock()
+	ClientCtx.LastAutoKey = expectedKey
 
 	task.spawn(function()
 		local function isStaleAuto()
-			return (not STATE.Alive) or (not CONFIG.AutoPlay) or (STATE.AutoGen ~= myAutoGen) or (STATE.LastKey ~= expectedKey)
+			return (not ClientCtx.Alive) or (not CONFIG.AutoPlay) or (ClientCtx.AutoGen ~= myAutoGen) or (ClientCtx.LastKey ~= expectedKey)
 		end
 
-		local turbo = CONFIG.AntiEngineTurbo and STATE.Opp.turboActive and kind == "online"
+		local turbo = CONFIG.AntiEngineTurbo and ClientCtx.Opp.turboActive and kind == "online"
 		local liveMsInit = (kind == "online" and session.myColor) and getLiveClockMs(session, session.myColor) or nil
 		local isFastInit = turbo or (liveMsInit ~= nil and liveMsInit < 12000)
 		local targetTotal, phaseTag = computeSmartAutoDelay(session, res)
@@ -5036,20 +5017,20 @@ performSafeAutoMove = function(session, res, expectedKey)
 		-- ensure game-start board transition/flip has settled before clicking!
 		local plyNow = getSessionPly(session)
 		local nowT = os.clock()
-		if plyNow <= 1 and STATE.SessionStartedAt > 0 then
-			local anchor = math.max(STATE.SessionStartedAt, STATE.LastPageSwitchAt or 0)
+		if plyNow <= 1 and ClientCtx.SessionStartedAt > 0 then
+			local anchor = math.max(ClientCtx.SessionStartedAt, ClientCtx.LastPageSwitchAt or 0)
 			local settleNeed = 0.40 - (nowT - anchor)
 			if settleNeed > waitSec then
 				waitSec = settleNeed
 			end
-		elseif (STATE.LastPageSwitchAt or 0) > 0 then
-			local pageSettle = 0.40 - (nowT - STATE.LastPageSwitchAt)
+		elseif (ClientCtx.LastPageSwitchAt or 0) > 0 then
+			local pageSettle = 0.40 - (nowT - ClientCtx.LastPageSwitchAt)
 			if pageSettle > waitSec then
 				waitSec = pageSettle
 			end
 		end
 
-		STATE.AutoExpectedWait = waitSec
+		ClientCtx.AutoExpectedWait = waitSec
 		if Window and type(Window.SetScriptStatus) == "function" then
 			pcall(Window.SetScriptStatus, Window, "Auto · " .. phaseTag, string.format("%s · %.2fs", res.san or res.best, waitSec))
 		end
@@ -5057,20 +5038,20 @@ performSafeAutoMove = function(session, res, expectedKey)
 		local endAt = os.clock() + waitSec
 		while os.clock() < endAt do
 			if isStaleAuto() then
-				if STATE.AutoGen == myAutoGen then
-					STATE.AutoPending = false
+				if ClientCtx.AutoGen == myAutoGen then
+					ClientCtx.AutoPending = false
 				end
 				return
 			end
 			-- If Turbo activates mid-wait, cut remaining wait immediately!
-			if CONFIG.AntiEngineTurbo and STATE.Opp.turboActive and kind == "online" and (endAt - os.clock()) > 0.14 then
+			if CONFIG.AntiEngineTurbo and ClientCtx.Opp.turboActive and kind == "online" and (endAt - os.clock()) > 0.14 then
 				endAt = os.clock() + 0.06
 			end
 			task.wait(0.03)
 		end
 
-		-- Refresh turbo & fastClick state AFTER wait loop so mid-wait Turbo gets fast clicks immediately!
-		turbo = CONFIG.AntiEngineTurbo and STATE.Opp.turboActive and kind == "online"
+		-- Refresh turbo & fastClick ClientCtx AFTER wait loop so mid-wait Turbo gets fast clicks immediately!
+		turbo = CONFIG.AntiEngineTurbo and ClientCtx.Opp.turboActive and kind == "online"
 		local liveMsAfter = (kind == "online" and session.myColor) and getLiveClockMs(session, session.myColor) or nil
 		local fastClick = turbo or (liveMsAfter ~= nil and liveMsAfter < 12000)
 
@@ -5079,7 +5060,7 @@ performSafeAutoMove = function(session, res, expectedKey)
 		local moveRegistered = false
 		local attempt = 0
 		while attempt < 3 do
-			local curApp = STATE.App
+			local curApp = ClientCtx.App
 			if isStaleAuto() or not curApp or curApp.session ~= session or session.over or not session:isMyTurn() then
 				moveRegistered = true
 				break
@@ -5092,7 +5073,7 @@ performSafeAutoMove = function(session, res, expectedKey)
 			-- Pause cleanly if unfocused / typing / holding mouse button (protects Layer-5 bl=0!)
 			local safeIn, pauseWhy = isSafeToSendInput()
 			if not safeIn then
-				STATE.AutoPendingAt = os.clock()
+				ClientCtx.AutoPendingAt = os.clock()
 				if Window and type(Window.SetScriptStatus) == "function" then
 					pcall(Window.SetScriptStatus, Window, "Auto · Paused", pauseWhy or "Waiting")
 				end
@@ -5104,7 +5085,7 @@ performSafeAutoMove = function(session, res, expectedKey)
 			if type(curApp.fullPage) == "function" then
 				local okFull, isFull = pcall(curApp.fullPage)
 				if okFull and isFull then
-					STATE.AutoPendingAt = os.clock()
+					ClientCtx.AutoPendingAt = os.clock()
 					task.wait(0.14)
 					continue
 				end
@@ -5118,16 +5099,40 @@ performSafeAutoMove = function(session, res, expectedKey)
 			end
 
 			attempt += 1
-			if attempt > 1 and type(curBoard.deselect) == "function" then
-				pcall(function() curBoard:deselect() end)
-				task.wait(0.04)
-			end
-
 			local inset = GuiService:GetGuiInset()
 			local sqPx = f.AbsoluteSize.X / 8
 			local jitter = sqPx * 0.11
 			local pFrom = f.AbsolutePosition + inset + sqCenterLocal(res.fromSq, curBoard.flipped, sqPx)
 			local pTo = f.AbsolutePosition + inset + sqCenterLocal(res.toSq, curBoard.flipped, sqPx)
+
+			local existingCol = curBoard.overlayLayer and curBoard.overlayLayer:FindFirstChild("PromoColumn")
+			local existingPromoBtn = existingCol and findPromoChoiceButton(existingCol, (res.promo and res.promo ~= 0) and res.promo or 5, pTo, inset) or nil
+			if existingPromoBtn and isSafeToSendInput() then
+				local function abortPromo()
+					return (not ClientCtx.Alive) or (ClientCtx.AutoGen ~= myAutoGen) or (curApp.session ~= session) or session.over or (getSessionPly(session) ~= targetPly)
+				end
+				if clickPromoChoice(existingPromoBtn, sqPx, fastClick, abortPromo) then
+					ClientCtx.LastAutoClickAt = os.clock()
+				end
+				local verifyUntil = os.clock() + (fastClick and 0.22 or 0.36)
+				while os.clock() < verifyUntil do
+					if not ClientCtx.Alive or ClientCtx.AutoGen ~= myAutoGen or curApp.session ~= session or session.over or getSessionPly(session) ~= targetPly or not session:isMyTurn() then
+						moveRegistered = true
+						break
+					end
+					task.wait(0.03)
+				end
+				if moveRegistered or getSessionPly(session) ~= targetPly or not session:isMyTurn() or session.over then
+					moveRegistered = true
+					break
+				end
+				continue
+			end
+
+			if attempt > 1 and type(curBoard.deselect) == "function" then
+				pcall(function() curBoard:deselect() end)
+				task.wait(0.04)
+			end
 
 			-- Never click BeverlyHub's own MainFrame: auto-hide cleanly and re-sample coordinates
 			if ensureBoardUnoccluded(pFrom, pTo, inset) then
@@ -5160,14 +5165,14 @@ performSafeAutoMove = function(session, res, expectedKey)
 			end
 
 			-- Refresh fastClick again & brief human piece-hold pause in non-Turbo middlegame
-			turbo = CONFIG.AntiEngineTurbo and STATE.Opp.turboActive and kind == "online"
+			turbo = CONFIG.AntiEngineTurbo and ClientCtx.Opp.turboActive and kind == "online"
 			local msCheck = (kind == "online" and session.myColor) and getLiveClockMs(session, session.myColor) or 60000
 			fastClick = turbo or (msCheck ~= nil and msCheck < 12000)
 
 			local clickPause = fastClick
 				and (0.022 + math.random() * 0.020)
 				or (0.075 + math.random() * 0.065)
-			if not fastClick and not STATE.Opp.suspect and plyNow >= 8 and attempt == 1 and math.random() < 0.22 then
+			if not fastClick and not ClientCtx.Opp.suspect and plyNow >= 8 and attempt == 1 and math.random() < 0.22 then
 				if msCheck and msCheck > 30000 then
 					clickPause += 0.16 + math.random() * 0.34
 				end
@@ -5225,20 +5230,28 @@ performSafeAutoMove = function(session, res, expectedKey)
 				task.wait(0.08)
 				continue
 			end
-			STATE.LastAutoClickAt = os.clock()
+			ClientCtx.LastAutoClickAt = os.clock()
 
-			-- Handle manual promotion popup if it opens (poll up to 0.40s with bounded jitter)
+			-- Handle manual promotion popup if it opens (poll up to 0.55s and wait for PopScale settle)
 			if res.promo and res.promo ~= 0 and curBoard.overlayLayer then
-				local promoDeadline = os.clock() + 0.40
+				local promoDeadline = os.clock() + 0.55
 				local promoBtn = nil
-				while os.clock() < promoDeadline and STATE.Alive and STATE.AutoGen == myAutoGen do
+				local function abortPromo()
+					return (not ClientCtx.Alive) or (ClientCtx.AutoGen ~= myAutoGen) or (curApp.session ~= session) or session.over or (getSessionPly(session) ~= targetPly)
+				end
+				while os.clock() < promoDeadline and ClientCtx.Alive and ClientCtx.AutoGen == myAutoGen do
 					if curApp.session ~= session or session.over or getSessionPly(session) ~= targetPly then
 						break
 					end
 					local col = curBoard.overlayLayer:FindFirstChild("PromoColumn")
 					if col then
-						local found = col:FindFirstChild("Choice" .. tostring(res.promo))
-						if found and found:IsA("GuiObject") and found.Visible and found.AbsoluteSize.X > 4 then
+						local pInsetNow = GuiService:GetGuiInset()
+						local fNow = curApp.board and curApp.board.frame
+						local pToNow = (fNow and fNow.AbsoluteSize.X >= 80)
+							and (fNow.AbsolutePosition + pInsetNow + sqCenterLocal(res.toSq, curBoard.flipped, fNow.AbsoluteSize.X / 8))
+							or pTo
+						local found = findPromoChoiceButton(col, res.promo, pToNow, pInsetNow)
+						if found then
 							promoBtn = found
 							break
 						end
@@ -5246,22 +5259,14 @@ performSafeAutoMove = function(session, res, expectedKey)
 					task.wait(0.025)
 				end
 				if promoBtn and promoBtn.Parent and isSafeToSendInput() then
-					local pInset = GuiService:GetGuiInset()
-					local pj = math.min(promoBtn.AbsoluteSize.X, promoBtn.AbsoluteSize.Y) * 0.12
-					local pc = promoBtn.AbsolutePosition + pInset + promoBtn.AbsoluteSize * 0.5
-					ensureBoardUnoccluded(pc, pc, pInset)
-					sendSafeClick(
-						pc.X + (math.random() * 2 - 1) * pj,
-						pc.Y + (math.random() * 2 - 1) * pj,
-						fastClick
-					)
+					clickPromoChoice(promoBtn, sqPx2, fastClick, abortPromo)
 				end
 			end
 
 			-- Verify move registered before finishing
 			local verifyUntil = os.clock() + (fastClick and 0.22 or 0.36)
 			while os.clock() < verifyUntil do
-				if not STATE.Alive or STATE.AutoGen ~= myAutoGen or curApp.session ~= session or session.over or getSessionPly(session) ~= targetPly or not session:isMyTurn() then
+				if not ClientCtx.Alive or ClientCtx.AutoGen ~= myAutoGen or curApp.session ~= session or session.over or getSessionPly(session) ~= targetPly or not session:isMyTurn() then
 					moveRegistered = true
 					break
 				end
@@ -5275,20 +5280,20 @@ performSafeAutoMove = function(session, res, expectedKey)
 
 		-- CRITICAL START-OF-GAME RECOVERY: If board/intro ate all 3 clicks, unlock LastAutoKey so watchdog retries!
 		if not moveRegistered
-			and STATE.Alive
-			and STATE.AutoGen == myAutoGen
-			and STATE.App
-			and STATE.App.session == session
+			and ClientCtx.Alive
+			and ClientCtx.AutoGen == myAutoGen
+			and ClientCtx.App
+			and ClientCtx.App.session == session
 			and not session.over
 			and session:isMyTurn()
 			and getSessionPly(session) == targetPly
 		then
-			STATE.LastAutoKey = ""
-			STATE.AutoRetryAfter = os.clock() + 0.55
+			ClientCtx.LastAutoKey = ""
+			ClientCtx.AutoRetryAfter = os.clock() + 0.55
 		end
-		if STATE.AutoGen == myAutoGen then
+		if ClientCtx.AutoGen == myAutoGen then
 			HUD.tempHiddenForClick = false
-			STATE.AutoPending = false
+			ClientCtx.AutoPending = false
 		end
 	end)
 end
@@ -5303,13 +5308,13 @@ local function connectToRoChess()
 	if not appMod then return false end
 	local ok, app = pcall(require, appMod)
 	if not ok or type(app) ~= "table" then return false end
-	STATE.App = app
-	STATE.Board = app.board
+	ClientCtx.App = app
+	ClientCtx.Board = app.board
 	return true
 end
 
 local function isBoardRenderable()
-	local app = STATE.App
+	local app = ClientCtx.App
 	if not app or not app.board or not app.board.frame then
 		return false
 	end
@@ -5339,13 +5344,13 @@ local function resolveMoveAccentColor(sess, res)
 	if res and res.source == "FarmBlunder" then
 		return BADGE_COLORS.farm
 	end
-	if CONFIG.AutoFarm and STATE.Farm.throwArmed and STATE.Farm.phase ~= "opening" and STATE.Farm.phase ~= "idle" then
+	if CONFIG.AutoFarm and ClientCtx.Farm.throwArmed and ClientCtx.Farm.phase ~= "opening" and ClientCtx.Farm.phase ~= "idle" then
 		return BADGE_COLORS.farm
 	end
 	if CONFIG.AntiEngineTurbo and sess and sess.kind == "online" then
-		if STATE.Opp.turboActive then
+		if ClientCtx.Opp.turboActive then
 			return BADGE_COLORS.turbo
-		elseif STATE.Opp.suspect then
+		elseif ClientCtx.Opp.suspect then
 			return BADGE_COLORS.suspect
 		end
 	end
@@ -5357,7 +5362,7 @@ local function resolveMoveAccentColor(sess, res)
 end
 
 local function renderOverlay()
-	local app = STATE.App
+	local app = ClientCtx.App
 	local board = app and app.board
 	local sess = app and app.session
 	local show = CONFIG.Enabled and isBoardRenderable() and board and board.frame and board.frame.AbsoluteSize.X > 40
@@ -5415,10 +5420,10 @@ local function renderOverlay()
 			EVALBAR.tooltip.Position = UDim2.fromOffset(barX + barW + 8, tipY)
 			EVALBAR.tooltip.Visible = EVALBAR.hovered
 		end
-		if STATE.LastEvalFlip ~= flipped then
-			STATE.LastEvalFlip = flipped
-			local evCp = (STATE.CurrentResult and STATE.CurrentResult.evalCp) or STATE.EvalWhiteCp or 0
-			local evMate = (STATE.CurrentResult and STATE.CurrentResult.mate) or STATE.EvalMate
+		if ClientCtx.LastEvalFlip ~= flipped then
+			ClientCtx.LastEvalFlip = flipped
+			local evCp = (ClientCtx.CurrentResult and ClientCtx.CurrentResult.evalCp) or ClientCtx.EvalWhiteCp or 0
+			local evMate = (ClientCtx.CurrentResult and ClientCtx.CurrentResult.mate) or ClientCtx.EvalMate
 			updateEvalBarVisual(evCp, evMate, flipped)
 		end
 	else
@@ -5426,7 +5431,7 @@ local function renderOverlay()
 		if EVALBAR.tooltip then EVALBAR.tooltip.Visible = false end
 	end
 
-	local res = STATE.CurrentResult
+	local res = ClientCtx.CurrentResult
 	local validForTurn = res ~= nil
 		and (not sess.over)
 		and (not CONFIG.OnlyMyTurn or sess.myColor == nil or sess:isMyTurn())
@@ -5465,9 +5470,9 @@ local function renderOverlay()
 		tostring(CONFIG.ShowArrows), tostring(CONFIG.ShowPonder),
 		tostring(res.mate), tostring(accentColor),
 	}, "|")
-	if STATE.LastArrowSig ~= arrowSig then
+	if ClientCtx.LastArrowSig ~= arrowSig then
 		clearArrows()
-		STATE.LastArrowSig = arrowSig
+		ClientCtx.LastArrowSig = arrowSig
 		if CONFIG.ShowArrows then
 			if CONFIG.ShowPonder and res.ponderFrom and res.ponderTo then
 				drawBoardArrow(res.ponderFrom, res.ponderTo, flipped, sqPx, THEME.Amber, 0.56, 2)
@@ -5502,15 +5507,15 @@ end
 
 local function computeLiveFyi(sess, res, thinking)
 	local now = os.clock()
-	local f = STATE.Farm
-	local o = STATE.Opp
+	local f = ClientCtx.Farm
+	local o = ClientCtx.Opp
 
 	-- 1. Idle / Lobby / Breather
 	if not sess or sess.kind == "idle" or not sess.engine then
 		if CONFIG.AutoFarm then
 			if f.breakUntil > now then
 				return "sleepy", string.format("Ngopi dulu %.0fd biar kelihatan istirahat natural sebelum cari match baru.", f.breakUntil - now), BADGE_COLORS.fallback
-			elseif not STATE.WindowFocused then
+			elseif not ClientCtx.WindowFocused then
 				return "sleepy", "Window lagi gak fokus — Auto-Farm aku pause bentar biar aman.", BADGE_COLORS.fallback
 			else
 				local b = Farm.getBucket and Farm.getBucket(f.activeClass)
@@ -5530,8 +5535,8 @@ local function computeLiveFyi(sess, res, thinking)
 	end
 
 	local myColor = sess.myColor or (sess.engine.side or 1)
-	local evalCp = (res and res.evalCp) or STATE.EvalWhiteCp or 0
-	local mateVal = (res and res.mate) or STATE.EvalMate
+	local evalCp = (res and res.evalCp) or ClientCtx.EvalWhiteCp or 0
+	local mateVal = (res and res.mate) or ClientCtx.EvalMate
 	local myEval = evalCp * myColor
 	local myMate = mateVal and (mateVal * myColor) or nil
 	local ply = getSessionPly(sess)
@@ -5584,12 +5589,19 @@ local function computeLiveFyi(sess, res, thinking)
 		end
 	end
 
-	-- 4b. Puzzle Finished / Auto Next Puzzle
-	if sess.kind == "puzzle" and sess.pz and sess.pz.done then
-		if CONFIG.AutoNextPuzzle then
-			return "hyped", "Puzzle beres! Otomatis lanjut ke puzzle berikutnya...", BADGE_COLORS.puzzle
+	-- 4b. Puzzle Finished / Missed / Auto Next Puzzle
+	if sess.kind == "puzzle" and sess.pz then
+		if sess.pz.done then
+			if CONFIG.AutoNextPuzzle then
+				return "hyped", "Puzzle beres! Otomatis lanjut ke puzzle berikutnya...", BADGE_COLORS.puzzle
+			end
+			return "hyped", "Mantap, puzzle selesai! Klik Next buat lanjut.", BADGE_COLORS.puzzle
+		elseif sess.pz.missed or sess.pz.wrong or sess.pz.msg == "wrong" then
+			if CONFIG.AutoNextPuzzle then
+				return "nervous", "Puzzle gagal — otomatis lanjut ke puzzle berikutnya...", BADGE_COLORS.puzzle
+			end
+			return "nervous", "Salah langkah — coba lagi atau klik Next.", BADGE_COLORS.puzzle
 		end
-		return "hyped", "Mantap, puzzle selesai! Klik Next buat lanjut.", BADGE_COLORS.puzzle
 	end
 
 	-- 5. Tactical Highlights (Blunder, Ponder Hit, Promo, Sharp Only-Move, Auto-Adapt)
@@ -5647,7 +5659,7 @@ local function computeLiveFyi(sess, res, thinking)
 		if sess.kind == "puzzle" or sess.kind == "rush" then
 			return "calm", "Langkah bagus! Tunggu balasan puzzle sebentar...", BADGE_COLORS.puzzle
 		end
-		local prefetching = (STATE.PrefetchDone ~= nil and not STATE.PrefetchDone.done)
+		local prefetching = (ClientCtx.PrefetchDone ~= nil and not ClientCtx.PrefetchDone.done)
 		if prefetching then
 			return "thinking", "Sambil lawan mikir, aku siapin balasan 0ms.", BADGE_COLORS.vpssf
 		end
@@ -5673,7 +5685,7 @@ local function updateEngineBadge(text, kind, sess, res, thinking)
 	if not HUD.root then
 		return
 	end
-	sess = sess or (STATE.App and STATE.App.session)
+	sess = sess or (ClientCtx.App and ClientCtx.App.session)
 	local col = BADGE_COLORS[kind] or BADGE_COLORS.idle
 	if res and res.mate and res.mate ~= 0 then
 		col = BADGE_COLORS.mate
@@ -5693,8 +5705,8 @@ local function updateEngineBadge(text, kind, sess, res, thinking)
 	end
 
 	-- High-contrast Chess.com / Lichess Eval Pill
-	local evCp = (res and res.evalCp) or STATE.EvalWhiteCp or 0
-	local evMate = (res and res.mate) or STATE.EvalMate
+	local evCp = (res and res.evalCp) or ClientCtx.EvalWhiteCp or 0
+	local evMate = (res and res.mate) or ClientCtx.EvalMate
 	local hasGame = (sess ~= nil and sess.kind ~= "idle")
 	local evTxt = "--"
 	if hasGame then
@@ -5751,7 +5763,7 @@ local function updateEngineBadge(text, kind, sess, res, thinking)
 end
 
 local function resetOpponentTracker(sess, gameId)
-	local o = STATE.Opp
+	local o = ClientCtx.Opp
 	o.gameRef = sess
 	o.gameId = gameId
 	o.lastPly = -1
@@ -5781,12 +5793,12 @@ local function resetOpponentTracker(sess, gameId)
 	o.notified = false
 	o.adaptTier = nil
 	o.lastAdaptPly = -1
-	STATE.LastMyTurnResult = nil
+	ClientCtx.LastMyTurnResult = nil
 	cancelPrefetchState()
 end
 
 local function recomputeOpponentSuspicion()
-	local o = STATE.Opp
+	local o = ClientCtx.Opp
 	local score = 0
 	local rate = (o.checked > 0) and (o.hits / o.checked) or 0
 
@@ -5867,7 +5879,7 @@ local function formatOpponentLabel(sess)
 	if not sess or sess.kind ~= "online" then
 		return "Opponent: --"
 	end
-	local o = STATE.Opp
+	local o = ClientCtx.Opp
 	local specSuffix = ((o.spectators or 0) > 0) and string.format(" · %d spec", o.spectators) or ""
 	if o.spectatorPaused then
 		return string.format("Opponent: %s (%d%%) · TURBO PAUSED%s", o.engineDetected and "ENGINE" or "Pressure", o.suspicion, specSuffix)
@@ -5885,15 +5897,15 @@ end
 
 local function updateOpponentDetector(sess)
 	if not sess or sess.kind ~= "online" or not sess.engine then
-		if STATE.Opp.gameId ~= nil or STATE.Opp.gameRef ~= nil then
+		if ClientCtx.Opp.gameId ~= nil or ClientCtx.Opp.gameRef ~= nil then
 			resetOpponentTracker(nil, nil)
 		end
 		return
 	end
 
 	local gid = tostring(sess.id or "online")
-	local o = STATE.Opp
-	-- v2.1.0 Fix #2: track both table ref and id so nil/reused sess.id never leaks prior game state
+	local o = ClientCtx.Opp
+	-- v2.1.0 Fix #2: track both table ref and id so nil/reused sess.id never leaks prior game ClientCtx
 	if o.gameRef ~= sess or o.gameId ~= gid then
 		resetOpponentTracker(sess, gid)
 	end
@@ -5919,7 +5931,7 @@ local function updateOpponentDetector(sess)
 				-- We just played our move; start opponent timer & prefetch their expected Stockfish ponder reply!
 				o.oppTurnStartAt = now
 				local myUci = (type(sess.ucis) == "table") and sess.ucis[ply] or nil
-				local lastRes = STATE.LastMyTurnResult
+				local lastRes = ClientCtx.LastMyTurnResult
 				if lastRes
 					and isStockfishSource(lastRes.source)
 					and lastRes.best == myUci
@@ -5944,7 +5956,7 @@ local function updateOpponentDetector(sess)
 				-- Opponent just moved (it is our turn again!)
 				-- Cancel non-matching speculative prefetch immediately so live solvePosition has zero lock contention
 				local curF4 = fen4Key(sess.engine:getFen())
-				if STATE.PrefetchFen4 ~= "" and STATE.PrefetchFen4 ~= curF4 then
+				if ClientCtx.PrefetchFen4 ~= "" and ClientCtx.PrefetchFen4 ~= curF4 then
 					cancelPrefetchState()
 				end
 
@@ -5963,8 +5975,8 @@ local function updateOpponentDetector(sess)
 
 					local dt
 					if jumpedTwo then
-						if STATE.LastAutoClickAt > 0 and (now - STATE.LastAutoClickAt) <= 1.5 then
-							dt = math.clamp(now - STATE.LastAutoClickAt, 0.05, 1.5)
+						if ClientCtx.LastAutoClickAt > 0 and (now - ClientCtx.LastAutoClickAt) <= 1.5 then
+							dt = math.clamp(now - ClientCtx.LastAutoClickAt, 0.05, 1.5)
 						else
 							dt = 0.08
 						end
@@ -6053,7 +6065,7 @@ local function updateOpponentDetector(sess)
 	end
 	o.clockPressure = clockPressure
 
-	local farmSuppress = (CONFIG.AutoFarm and STATE.Farm.throwArmed == true)
+	local farmSuppress = (CONFIG.AutoFarm and ClientCtx.Farm.throwArmed == true)
 	local spectators = getLiveSpectatorCount(sess)
 	local rawWantTurbo = (not farmSuppress) and CONFIG.AntiEngineTurbo and (o.engineDetected or clockPressure)
 	local specSuppress = CONFIG.PauseTurboOnSpectate and (spectators > 0)
@@ -6116,16 +6128,16 @@ do
 	end
 
 	local function ensureRootData()
-		if type(STATE.Farm.data) ~= "table" then
-			STATE.Farm.data = { version = 1, resume = {}, buckets = {} }
+		if type(ClientCtx.Farm.data) ~= "table" then
+			ClientCtx.Farm.data = { version = 1, resume = {}, buckets = {} }
 		end
-		if type(STATE.Farm.data.buckets) ~= "table" then
-			STATE.Farm.data.buckets = {}
+		if type(ClientCtx.Farm.data.buckets) ~= "table" then
+			ClientCtx.Farm.data.buckets = {}
 		end
-		if type(STATE.Farm.data.resume) ~= "table" then
-			STATE.Farm.data.resume = {}
+		if type(ClientCtx.Farm.data.resume) ~= "table" then
+			ClientCtx.Farm.data.resume = {}
 		end
-		return STATE.Farm.data
+		return ClientCtx.Farm.data
 	end
 
 	function Farm.loadState()
@@ -6145,7 +6157,7 @@ do
 		if okD and type(parsed) == "table" then
 			if type(parsed.buckets) ~= "table" then parsed.buckets = {} end
 			if type(parsed.resume) ~= "table" then parsed.resume = {} end
-			STATE.Farm.data = parsed
+			ClientCtx.Farm.data = parsed
 		end
 	end
 
@@ -6247,13 +6259,13 @@ do
 			end
 		end
 		local chosenTc = (CONFIG.AutoFindTc ~= "Selected") and CONFIG.AutoFindTc or (app and app.selectedTc)
-		return classFromTcString(chosenTc) or STATE.Farm.activeClass or "blitz"
+		return classFromTcString(chosenTc) or ClientCtx.Farm.activeClass or "blitz"
 	end
 
 	function Farm.getBucket(className)
 		local root = ensureRootData()
 		local uid = tostring(LocalPlayer and LocalPlayer.UserId or 0)
-		local cls = className or STATE.Farm.activeClass or "blitz"
+		local cls = className or ClientCtx.Farm.activeClass or "blitz"
 		local key = uid .. ":" .. cls
 		local b = root.buckets[key]
 		if type(b) ~= "table" then
@@ -6357,7 +6369,7 @@ do
 	end
 
 	function Farm.onLossTargetChanged()
-		local b = Farm.getBucket(STATE.Farm.activeClass)
+		local b = Farm.getBucket(ClientCtx.Farm.activeClass)
 		local base = CONFIG.FarmLossAfterElo or 45
 		local lo = math.max(12, math.floor(base * 0.80))
 		local hi = math.max(lo + 2, math.ceil(base * 1.20))
@@ -6368,7 +6380,7 @@ do
 	end
 
 	function Farm.disarmThrow(reason)
-		local f = STATE.Farm
+		local f = ClientCtx.Farm
 		local wasArmed = f.throwArmed or f.resignPending or f.phase ~= "idle"
 		f.throwArmed = false
 		f.phase = "idle"
@@ -6380,17 +6392,17 @@ do
 			f.deferReason = reason
 		end
 		if wasArmed then
-			STATE.LastAutoKey = ""
-			STATE.AutoRetryAfter = 0
+			ClientCtx.LastAutoKey = ""
+			ClientCtx.AutoRetryAfter = 0
 			scheduleRecalc()
 		end
-		Farm.refreshUi(STATE.App, STATE.App and STATE.App.session)
+		Farm.refreshUi(ClientCtx.App, ClientCtx.App and ClientCtx.App.session)
 	end
 
 	function Farm.resetStats()
-		local cls = Farm.getSessionClass(STATE.App, STATE.App and STATE.App.session)
+		local cls = Farm.getSessionClass(ClientCtx.App, ClientCtx.App and ClientCtx.App.session)
 		local b = Farm.getBucket(cls)
-		local curR = Farm.getProfileRating(STATE.App, cls) or b.lastKnownRating
+		local curR = Farm.getProfileRating(ClientCtx.App, cls) or b.lastKnownRating
 		b.startRating = curR
 		b.lastKnownRating = curR
 		b.eloGainedSinceLoss = 0
@@ -6403,8 +6415,8 @@ do
 		b.nextBreakAfter = math.random(5, 8)
 		b.netElo = 0
 		b.lastGameId = ""
-		STATE.Farm.breakUntil = 0
-		STATE.Farm.deferReason = "Stats reset"
+		ClientCtx.Farm.breakUntil = 0
+		ClientCtx.Farm.deferReason = "Stats reset"
 		Farm.disarmThrow("Stats reset")
 		Farm.saveState(false)
 		pcall(function()
@@ -6413,17 +6425,17 @@ do
 	end
 
 	function Farm.shouldUseThrowMove(session)
-		if not CONFIG.AutoFarm or not STATE.Farm.throwArmed then
+		if not CONFIG.AutoFarm or not ClientCtx.Farm.throwArmed then
 			return false
 		end
 		if not session or session.kind ~= "online" or session.over or not session:isMyTurn() then
 			return false
 		end
-		return STATE.Farm.phase == "blunder" or STATE.Farm.phase == "weak"
+		return ClientCtx.Farm.phase == "blunder" or ClientCtx.Farm.phase == "weak"
 	end
 
 	function Farm.pickThrowMove(fen, session, isCancelled)
-		local f = STATE.Farm
+		local f = ClientCtx.Farm
 		if f.phase == "weak" then
 			if math.random() < 0.55 then
 				local r = PureChess.pickHumanBlunder(fen, 90, 320, { allowMateIn1 = false })
@@ -6447,7 +6459,7 @@ do
 	end
 
 	local function executeCleanResign(app, sess)
-		if not STATE.Alive or not CONFIG.AutoFarm or not STATE.Farm.throwArmed then
+		if not ClientCtx.Alive or not CONFIG.AutoFarm or not ClientCtx.Farm.throwArmed then
 			return false
 		end
 		if not app or app.session ~= sess or sess.over then
@@ -6456,7 +6468,7 @@ do
 		if getSessionPly(sess) < 14 then
 			return false
 		end
-		if not STATE.WindowFocused then
+		if not ClientCtx.WindowFocused then
 			return false
 		end
 		if type(app.resign) ~= "function" then
@@ -6475,7 +6487,7 @@ do
 	end
 
 	local function scheduleNaturalResign(app, sess)
-		local f = STATE.Farm
+		local f = ClientCtx.Farm
 		if f.resignPending or not f.throwArmed or sess.over then
 			return
 		end
@@ -6485,8 +6497,8 @@ do
 		local myGen = f.resignGen
 
 		-- Cancel any in-flight AutoPlay click wait so we resign instead of moving
-		STATE.AutoGen += 1
-		STATE.AutoPending = false
+		ClientCtx.AutoGen += 1
+		ClientCtx.AutoPending = false
 
 		task.spawn(function()
 			local pauseSec = (CONFIG.FarmLossMode == "LateResign") and randTriangular(3.0, 7.0) or randTriangular(2.5, 6.0)
@@ -6495,7 +6507,7 @@ do
 
 			local endAt = os.clock() + pauseSec
 			while os.clock() < endAt do
-				if not STATE.Alive or not CONFIG.AutoFarm or not f.throwArmed or f.resignGen ~= myGen or not app or app.session ~= sess or sess.over then
+				if not ClientCtx.Alive or not CONFIG.AutoFarm or not f.throwArmed or f.resignGen ~= myGen or not app or app.session ~= sess or sess.over then
 					if f.resignGen == myGen then
 						f.resignPending = false
 					end
@@ -6506,8 +6518,8 @@ do
 
 			-- Wait gently if user momentarily alt-tabbed so we don't fire while unfocused
 			local focusWaitUntil = os.clock() + 8.0
-			while not STATE.WindowFocused and os.clock() < focusWaitUntil do
-				if not STATE.Alive or not CONFIG.AutoFarm or not f.throwArmed or f.resignGen ~= myGen or app.session ~= sess or sess.over then
+			while not ClientCtx.WindowFocused and os.clock() < focusWaitUntil do
+				if not ClientCtx.Alive or not CONFIG.AutoFarm or not f.throwArmed or f.resignGen ~= myGen or app.session ~= sess or sess.over then
 					if f.resignGen == myGen then f.resignPending = false end
 					return
 				end
@@ -6515,7 +6527,7 @@ do
 			end
 
 			for attempt = 1, 2 do
-				if not STATE.Alive or not CONFIG.AutoFarm or not f.throwArmed or f.resignGen ~= myGen or app.session ~= sess or sess.over then
+				if not ClientCtx.Alive or not CONFIG.AutoFarm or not f.throwArmed or f.resignGen ~= myGen or app.session ~= sess or sess.over then
 					break
 				end
 				executeCleanResign(app, sess)
@@ -6540,7 +6552,7 @@ do
 	end
 
 	function Farm.onSessionStart(app, sess)
-		local f = STATE.Farm
+		local f = ClientCtx.Farm
 		f.gameRef = sess
 		f.gameId = tostring(sess.id or "")
 		f.gameAccounted = false
@@ -6646,7 +6658,7 @@ do
 	end
 
 	function Farm.onSessionOver(app, sess)
-		local f = STATE.Farm
+		local f = ClientCtx.Farm
 		if f.gameAccounted then
 			return
 		end
@@ -6688,7 +6700,7 @@ do
 			-- Poll up to 1.8s for server rating update to land on session slot / app.profile before queueing next match
 			local postMyR = nil
 			local dl = os.clock() + 1.8
-			while STATE.Alive and os.clock() < dl do
+			while ClientCtx.Alive and os.clock() < dl do
 				local slotR = Farm.getSessionRatings(app, sess, cls)
 				local profR = Farm.getProfileRating(app, cls)
 				if preMyR and slotR and slotR ~= preMyR then
@@ -6768,9 +6780,9 @@ do
 			if CONFIG.AutoFarm and (CONFIG.FarmStopAtElo or 0) > 0 and b.lastKnownRating and b.lastKnownRating >= CONFIG.FarmStopAtElo then
 				f.deferReason = string.format("Target %d Elo Reached!", CONFIG.FarmStopAtElo)
 				if Toggles.AutoFarm then Toggles.AutoFarm:SetValue(false) end
-				if STATE.Farm.autoEnabledAutoFind and Toggles.AutoFindMatch then
+				if ClientCtx.Farm.autoEnabledAutoFind and Toggles.AutoFindMatch then
 					Toggles.AutoFindMatch:SetValue(false)
-					STATE.Farm.autoEnabledAutoFind = false
+					ClientCtx.Farm.autoEnabledAutoFind = false
 				end
 				pcall(function()
 					Library:Notify({
@@ -6790,7 +6802,7 @@ do
 	end
 
 	function Farm.refreshUi(app, sess)
-		local f = STATE.Farm
+		local f = ClientCtx.Farm
 		local cls = Farm.getSessionClass(app, sess)
 		f.activeClass = cls
 		local b = Farm.getBucket(cls)
@@ -6809,7 +6821,7 @@ do
 			statusTxt = "Settling Rating..."
 		elseif f.breakUntil > now then
 			statusTxt = string.format("Breather (%.0fs left)", f.breakUntil - now)
-		elseif not STATE.WindowFocused then
+		elseif not ClientCtx.WindowFocused then
 			statusTxt = "Paused (Unfocused)"
 		elseif f.throwArmed then
 			if f.phase == "resigning" then
@@ -6837,7 +6849,7 @@ do
 	end
 
 	function Farm.tick(app, sess, now)
-		local f = STATE.Farm
+		local f = ClientCtx.Farm
 		if not app then
 			return
 		end
@@ -6871,10 +6883,10 @@ do
 				-- Phase 3 Resign evaluation (strictly >= 14 plies so never an abort!)
 				if ply >= 14 and fullMove >= f.resignMinMove and (f.phase == "blunder" or f.phase == "weak") then
 					local myColor = sess.myColor or 1
-					local curRes = STATE.CurrentResult
-					local rawCp = (curRes and curRes.evalCp) or STATE.EvalWhiteCp or 0
+					local curRes = ClientCtx.CurrentResult
+					local rawCp = (curRes and curRes.evalCp) or ClientCtx.EvalWhiteCp or 0
 					local myEvalCp = rawCp * myColor
-					local mateVal = (curRes and curRes.mate) or STATE.EvalMate
+					local mateVal = (curRes and curRes.mate) or ClientCtx.EvalMate
 					local oppForcedMate = (mateVal ~= nil and (mateVal * myColor) < 0)
 					local oppImmediateMate = oppForcedMate and math.abs(mateVal) <= 2
 
@@ -6925,13 +6937,18 @@ local function findVisiblePuzzleNextButton(app)
 		end
 		return true
 	end
+	local fallbackBtn = nil
 	for _, desc in ipairs(root:GetDescendants()) do
 		if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and (desc.Text == "Next" or desc.Text == "Try Again") then
 			local cur = desc:IsA("GuiButton") and desc or desc.Parent
 			while cur and cur ~= root do
 				if cur:IsA("GuiButton") then
 					if cur.Visible and cur.AbsoluteSize.X >= 30 and cur.AbsoluteSize.Y >= 20 and isAncestorChainVisible(cur) then
-						return cur
+						if desc.Text == "Next" then
+							return cur
+						elseif not fallbackBtn then
+							fallbackBtn = cur
+						end
 					end
 					break
 				end
@@ -6939,33 +6956,41 @@ local function findVisiblePuzzleNextButton(app)
 			end
 		end
 	end
-	return nil
+	return fallbackBtn
 end
 
 local function tickAutoNextPuzzle(app, sess, now)
 	if not CONFIG.AutoNextPuzzle or not app or not app.pages or app.pages.current ~= "puzzles" then
-		STATE.PuzzleDoneKey = ""
-		STATE.PuzzleDoneAt = 0
+		ClientCtx.PuzzleDoneKey = ""
+		ClientCtx.PuzzleDoneAt = 0
 		return
 	end
 	local pz = (sess and sess.kind == "puzzle") and sess.pz or nil
-	if not pz or not pz.done or pz.busy then
-		STATE.PuzzleDoneKey = ""
-		STATE.PuzzleDoneAt = 0
+	if pz and pz.busy then
+		ClientCtx.PuzzleDoneKey = ""
+		ClientCtx.PuzzleDoneAt = 0
+		return
+	end
+	local isPuzzleEnded = pz and (pz.done == true or pz.missed == true or pz.wrong == true or pz.msg == "wrong") or false
+	local preBtn = (not isPuzzleEnded) and findVisiblePuzzleNextButton(app) or nil
+	if not isPuzzleEnded and not preBtn then
+		ClientCtx.PuzzleDoneKey = ""
+		ClientCtx.PuzzleDoneAt = 0
 		return
 	end
 
-	local pKey = tostring(sess) .. "|" .. tostring(pz.data and pz.data.id or "")
-	if STATE.PuzzleDoneKey ~= pKey then
-		STATE.PuzzleDoneKey = pKey
-		STATE.PuzzleDoneAt = now
-		STATE.PuzzleNextDelay = randTriangular(0.95, 1.55)
+	local pState = (pz and pz.done and "done") or (pz and "missed") or "retry"
+	local pKey = tostring(sess) .. "|" .. tostring(pz and pz.data and pz.data.id or "") .. "|" .. pState
+	if ClientCtx.PuzzleDoneKey ~= pKey then
+		ClientCtx.PuzzleDoneKey = pKey
+		ClientCtx.PuzzleDoneAt = now
+		ClientCtx.PuzzleNextDelay = randTriangular(0.95, 1.55)
 		return
 	end
-	if (now - STATE.PuzzleDoneAt) < (STATE.PuzzleNextDelay or 1.15) then
+	if (now - ClientCtx.PuzzleDoneAt) < (ClientCtx.PuzzleNextDelay or 1.15) then
 		return
 	end
-	if (now - (STATE.PuzzleNextClickAt or 0)) < 3.2 then
+	if (now - (ClientCtx.PuzzleNextClickAt or 0)) < 3.2 then
 		return
 	end
 	local safeIn = isSafeToSendInput()
@@ -6978,9 +7003,9 @@ local function tickAutoNextPuzzle(app, sess, now)
 		return
 	end
 
-	STATE.PuzzleNextClickAt = now
+	ClientCtx.PuzzleNextClickAt = now
 	task.spawn(function()
-		if not STATE.Alive or not CONFIG.AutoNextPuzzle then
+		if not ClientCtx.Alive or not CONFIG.AutoNextPuzzle then
 			return
 		end
 		local inset = GuiService:GetGuiInset()
@@ -7005,15 +7030,15 @@ end
 
 local function tickAutoFindMatch(app, sess, now)
 	if (not CONFIG.AutoFindMatch and not CONFIG.AutoFarm) or not app or not app.profile then
-		STATE.Farm.idleSince = 0
+		ClientCtx.Farm.idleSince = 0
 		return
 	end
 	if app.searching or app.joining then
 		return
 	end
 	if type(app.inLiveGame) == "function" and app.inLiveGame() then
-		STATE.AutoFindOverAt = 0
-		STATE.Farm.idleSince = 0
+		ClientCtx.AutoFindOverAt = 0
+		ClientCtx.Farm.idleSince = 0
 		return
 	end
 	-- Do not interfere while enrolled in a running Tournament bracket
@@ -7021,15 +7046,15 @@ local function tickAutoFindMatch(app, sess, now)
 		return
 	end
 	-- v2.1.0 Fix #4: Pause queueing while window is unfocused if AutoPlay/AutoFarm is active (prevents AFK timeouts & bl=1)
-	if (CONFIG.AutoPlay or CONFIG.AutoFarm) and not STATE.WindowFocused then
+	if (CONFIG.AutoPlay or CONFIG.AutoFarm) and not ClientCtx.WindowFocused then
 		return
 	end
 	-- Wait for post-game Elo delta settle & periodic human breather
-	if STATE.Farm.settlingGame then
+	if ClientCtx.Farm.settlingGame then
 		return
 	end
-	if CONFIG.AutoFarm and STATE.Farm.breakUntil > now then
-		setPulseStatus("Farm · Breather", string.format("Next queue in %.0fs", STATE.Farm.breakUntil - now))
+	if CONFIG.AutoFarm and ClientCtx.Farm.breakUntil > now then
+		setPulseStatus("Farm · Breather", string.format("Next queue in %.0fs", ClientCtx.Farm.breakUntil - now))
 		return
 	end
 	-- Check Target Elo Cap before queueing
@@ -7045,38 +7070,38 @@ local function tickAutoFindMatch(app, sess, now)
 	local canQueue = false
 	if not sess or sess.kind == "idle" then
 		-- Enforce settle delay on idle so startup / post-teleport doesn't fire on frame 1
-		if STATE.Farm.idleSince == 0 then
-			STATE.Farm.idleSince = now
+		if ClientCtx.Farm.idleSince == 0 then
+			ClientCtx.Farm.idleSince = now
 		end
 		local idleNeed = CONFIG.AutoFarm and 2.2 or 1.8
-		if (now - STATE.Farm.idleSince) >= idleNeed then
+		if (now - ClientCtx.Farm.idleSince) >= idleNeed then
 			canQueue = true
 		end
 	elseif sess.kind == "online" and sess.over then
-		STATE.Farm.idleSince = 0
-		if STATE.AutoFindOverAt == 0 then
-			STATE.AutoFindOverAt = now
-			if STATE.Farm.nextQueueDelay <= 0 then
-				STATE.Farm.nextQueueDelay = CONFIG.AutoFarm and randTriangular(3.0, 9.0) or randTriangular(2.4, 4.2)
+		ClientCtx.Farm.idleSince = 0
+		if ClientCtx.AutoFindOverAt == 0 then
+			ClientCtx.AutoFindOverAt = now
+			if ClientCtx.Farm.nextQueueDelay <= 0 then
+				ClientCtx.Farm.nextQueueDelay = CONFIG.AutoFarm and randTriangular(3.0, 9.0) or randTriangular(2.4, 4.2)
 			end
 		end
-		if (now - STATE.AutoFindOverAt) >= math.max(2.0, STATE.Farm.nextQueueDelay or 3.0) then
+		if (now - ClientCtx.AutoFindOverAt) >= math.max(2.0, ClientCtx.Farm.nextQueueDelay or 3.0) then
 			canQueue = true
 		end
 	else
-		STATE.AutoFindOverAt = 0
-		STATE.Farm.idleSince = 0
+		ClientCtx.AutoFindOverAt = 0
+		ClientCtx.Farm.idleSince = 0
 	end
 
-	if canQueue and (now - STATE.AutoFindLastQueueAt >= 5.0) and type(app.startSearch) == "function" then
+	if canQueue and (now - ClientCtx.AutoFindLastQueueAt >= 5.0) and type(app.startSearch) == "function" then
 		local tc = (CONFIG.AutoFindTc == "Selected") and app.selectedTc or CONFIG.AutoFindTc
 		if tc == nil then
 			return
 		end
-		STATE.AutoFindLastQueueAt = now
-		STATE.AutoFindOverAt = 0
-		STATE.Farm.idleSince = 0
-		STATE.Farm.nextQueueDelay = 0
+		ClientCtx.AutoFindLastQueueAt = now
+		ClientCtx.AutoFindOverAt = 0
+		ClientCtx.Farm.idleSince = 0
+		ClientCtx.Farm.nextQueueDelay = 0
 		if app.modals and type(app.modals.closeAll) == "function" then
 			pcall(app.modals.closeAll)
 		end
@@ -7107,22 +7132,22 @@ local function updateHudReadout(sess, res, thinking)
 	setUiLabel("OpponentLabel", formatOpponentLabel(sess))
 
 	local turboTag = ""
-	if CONFIG.AutoFarm and STATE.Farm.throwArmed and sess.kind == "online" then
-		turboTag = (STATE.Farm.phase == "resigning") and " · Resign" or " · Farm"
+	if CONFIG.AutoFarm and ClientCtx.Farm.throwArmed and sess.kind == "online" then
+		turboTag = (ClientCtx.Farm.phase == "resigning") and " · Resign" or " · Farm"
 	elseif CONFIG.AntiEngineTurbo and sess.kind == "online" then
-		if STATE.Opp.spectatorPaused and (STATE.Opp.spectators or 0) > 0 then
-			turboTag = string.format(" · Turbo Pause (%d spec)", STATE.Opp.spectators)
-		elseif STATE.Opp.turboActive then
+		if ClientCtx.Opp.spectatorPaused and (ClientCtx.Opp.spectators or 0) > 0 then
+			turboTag = string.format(" · Turbo Pause (%d spec)", ClientCtx.Opp.spectators)
+		elseif ClientCtx.Opp.turboActive then
 			turboTag = " · Turbo"
-		elseif STATE.Opp.suspect then
+		elseif ClientCtx.Opp.suspect then
 			turboTag = " · Suspect"
-		elseif (STATE.Opp.spectators or 0) > 0 then
-			turboTag = string.format(" · %d spec", STATE.Opp.spectators)
+		elseif (ClientCtx.Opp.spectators or 0) > 0 then
+			turboTag = string.format(" · %d spec", ClientCtx.Opp.spectators)
 		end
 	end
 
 	if thinking then
-		local activeName = STATE.ActiveEngine or CONFIG.EngineMode
+		local activeName = ClientCtx.ActiveEngine or CONFIG.EngineMode
 		setUiLabel("EngineLabel", "Active Engine: " .. activeName .. turboTag .. " (Thinking...)")
 		setUiLabel("BestMoveLabel", "Best Move: Calculating...")
 		setUiLabel("EvalLabel", "Eval: --")
@@ -7133,7 +7158,7 @@ local function updateHudReadout(sess, res, thinking)
 
 	if res then
 		local engName = res.engineLabel or res.source or "Engine"
-		local engKind = (STATE.Opp.turboActive and CONFIG.AntiEngineTurbo and sess.kind == "online" and "turbo")
+		local engKind = (ClientCtx.Opp.turboActive and CONFIG.AntiEngineTurbo and sess.kind == "online" and "turbo")
 			or (res.engineKind or "stockfish")
 		local depthTag = (res.depth and res.depth > 0 and res.depth < 99) and (" d" .. tostring(res.depth)) or ""
 		local msTag = (res.ms and res.ms >= 0) and (" · " .. tostring(res.ms) .. "ms") or ""
@@ -7144,16 +7169,18 @@ local function updateHudReadout(sess, res, thinking)
 		local evStr = formatEvalText(res.evalCp, res.mate)
 		setUiLabel("EvalLabel", "Eval: " .. evStr)
 		setUiLabel("LineLabel", "Line: " .. table.concat(res.pv or { res.best }, "  "))
-		STATE.EvalWhiteCp = res.evalCp or 0
-		STATE.EvalMate = res.mate
-		updateEvalBarVisual(res.evalCp, res.mate, STATE.Board and STATE.Board.flipped == true)
+		ClientCtx.EvalWhiteCp = res.evalCp or 0
+		ClientCtx.EvalMate = res.mate
+		updateEvalBarVisual(res.evalCp, res.mate, ClientCtx.Board and ClientCtx.Board.flipped == true)
 		setPulseStatus(engName .. turboTag, (res.san or res.best) .. " (" .. evStr .. ")" .. depthTag)
 		updateEngineBadge(engName .. depthTag .. msTag .. turboTag, engKind, sess, res, false)
 	else
-		local isTerminal = (STATE.TerminalKey ~= "" and STATE.TerminalKey == STATE.LastKey)
-		local prefetching = (STATE.PrefetchDone ~= nil and not STATE.PrefetchDone.done)
-		local isPuzzleDone = (sess.kind == "puzzle" and sess.pz and sess.pz.done)
-		local waitTxt = isPuzzleDone and "Puzzle · Selesai"
+		local isTerminal = (ClientCtx.TerminalKey ~= "" and ClientCtx.TerminalKey == ClientCtx.LastKey)
+		local prefetching = (ClientCtx.PrefetchDone ~= nil and not ClientCtx.PrefetchDone.done)
+		local isPuzzleMissed = (sess.kind == "puzzle" and sess.pz and not sess.pz.done and (sess.pz.missed or sess.pz.wrong or sess.pz.msg == "wrong"))
+		local isPuzzleDone = (sess.kind == "puzzle" and sess.pz and (sess.pz.done or (CONFIG.AutoNextPuzzle and isPuzzleMissed)))
+		local waitTxt = (sess.kind == "puzzle" and sess.pz and sess.pz.done) and "Puzzle · Selesai"
+			or (isPuzzleDone and "Puzzle · Gagal")
 			or ((sess.kind == "puzzle" or sess.kind == "rush") and "Puzzle · Giliran Lawan")
 			or (isTerminal and "Posisi Akhir")
 			or (prefetching and "Ponder Prefetch...")
@@ -7164,60 +7191,60 @@ local function updateHudReadout(sess, res, thinking)
 		setUiLabel("LineLabel", "Line: --")
 		setPulseStatus((sess.over or isTerminal or isPuzzleDone) and "Finished" or "Waiting", kindCap .. " · " .. turnTxt)
 		local badgeKind = (isPuzzleDone and "puzzle")
-			or ((STATE.Opp.turboActive and CONFIG.AntiEngineTurbo and sess.kind == "online") and "turbo")
+			or ((ClientCtx.Opp.turboActive and CONFIG.AntiEngineTurbo and sess.kind == "online") and "turbo")
 			or "idle"
 		updateEngineBadge(((sess.over or isTerminal) and "Game Over" or waitTxt) .. turboTag, badgeKind, sess, nil, false)
 	end
 end
 
 triggerRecalc = function(force)
-	if not STATE.Alive then return end
-	local app = STATE.App
+	if not ClientCtx.Alive then return end
+	local app = ClientCtx.App
 	if not app then return end
 	local sess = app.session
 	if not sess or sess.kind == "idle" or not sess.engine then
-		if STATE.LastKey ~= "IDLE" or STATE.LastSessionRef ~= nil then
-			STATE.LastSessionRef = nil
-			STATE.LastSessionId = nil
-			STATE.SessionStartedAt = 0
-			STATE.LastKey = "IDLE"
-			STATE.TerminalKey = ""
-			STATE.LastAutoKey = ""
-			STATE.AutoGen += 1
-			STATE.AutoPending = false
-			STATE.AutoRetryAfter = 0
-			STATE.SearchGen += 1
-			STATE.Searching = false
-			STATE.ActiveStage = nil
-			STATE.CurrentResult = nil
-			STATE.LastArrowSig = ""
+		if ClientCtx.LastKey ~= "IDLE" or ClientCtx.LastSessionRef ~= nil then
+			ClientCtx.LastSessionRef = nil
+			ClientCtx.LastSessionId = nil
+			ClientCtx.SessionStartedAt = 0
+			ClientCtx.LastKey = "IDLE"
+			ClientCtx.TerminalKey = ""
+			ClientCtx.LastAutoKey = ""
+			ClientCtx.AutoGen += 1
+			ClientCtx.AutoPending = false
+			ClientCtx.AutoRetryAfter = 0
+			ClientCtx.SearchGen += 1
+			ClientCtx.Searching = false
+			ClientCtx.ActiveStage = nil
+			ClientCtx.CurrentResult = nil
+			ClientCtx.LastArrowSig = ""
 			cancelPrefetchState()
 			updateHudReadout(sess, nil, false)
 		end
 		return
 	end
 
-	-- Cleanly reset stale AutoPlay / turn state whenever a brand-new game session starts (rematch, bot, tournament round)!
+	-- Cleanly reset stale AutoPlay / turn ClientCtx whenever a brand-new game session starts (rematch, bot, tournament round)!
 	local curSessId = tostring(sess.id or "")
-	if sess ~= STATE.LastSessionRef or curSessId ~= STATE.LastSessionId then
-		STATE.LastSessionRef = sess
-		STATE.LastSessionId = curSessId
-		STATE.SessionStartedAt = os.clock()
-		STATE.LastAutoKey = ""
-		STATE.AutoGen += 1
-		STATE.AutoPending = false
-		STATE.AutoPendingAt = 0
-		STATE.AutoExpectedWait = 0
-		STATE.AutoRetryAfter = 0
-		STATE.LastKey = ""
-		STATE.TerminalKey = ""
-		STATE.CurrentResult = nil
-		STATE.LastEvalCp = nil
-		STATE.LastEvalFlip = nil
-		STATE.MissingResultSince = 0
-		STATE.LastArrowSig = ""
-		STATE.ActiveStage = nil
-		updateEvalBarVisual(0, nil, STATE.Board and STATE.Board.flipped == true)
+	if sess ~= ClientCtx.LastSessionRef or curSessId ~= ClientCtx.LastSessionId then
+		ClientCtx.LastSessionRef = sess
+		ClientCtx.LastSessionId = curSessId
+		ClientCtx.SessionStartedAt = os.clock()
+		ClientCtx.LastAutoKey = ""
+		ClientCtx.AutoGen += 1
+		ClientCtx.AutoPending = false
+		ClientCtx.AutoPendingAt = 0
+		ClientCtx.AutoExpectedWait = 0
+		ClientCtx.AutoRetryAfter = 0
+		ClientCtx.LastKey = ""
+		ClientCtx.TerminalKey = ""
+		ClientCtx.CurrentResult = nil
+		ClientCtx.LastEvalCp = nil
+		ClientCtx.LastEvalFlip = nil
+		ClientCtx.MissingResultSince = 0
+		ClientCtx.LastArrowSig = ""
+		ClientCtx.ActiveStage = nil
+		updateEvalBarVisual(0, nil, ClientCtx.Board and ClientCtx.Board.flipped == true)
 		force = true
 	end
 
@@ -7240,43 +7267,43 @@ triggerRecalc = function(force)
 		CONFIG.PlayStyle,
 		tostring(CONFIG.AutoAdapt),
 		tostring(CONFIG.AutoFarm),
-		tostring(STATE.Farm.phase),
+		tostring(ClientCtx.Farm.phase),
 		tostring(CONFIG.StockfishDepth),
 		tostring(CONFIG.LuauMaxDepth),
 		tostring(CONFIG.OnlyMyTurn),
 	}, "|")
 
-	if not force and key == STATE.LastKey then
+	if not force and key == ClientCtx.LastKey then
 		return
 	end
 	if force then
 		-- v2.1.0 Fix #1: clear LastAutoKey & AutoRetryAfter so forced recalc never deadlocks AutoPlay
-		STATE.AutoGen += 1
-		STATE.AutoPending = false
-		STATE.LastAutoKey = ""
-		STATE.AutoRetryAfter = 0
+		ClientCtx.AutoGen += 1
+		ClientCtx.AutoPending = false
+		ClientCtx.LastAutoKey = ""
+		ClientCtx.AutoRetryAfter = 0
 	end
-	STATE.LastKey = key
-	STATE.SearchGen += 1
-	local myGen = STATE.SearchGen
-	STATE.CurrentResult = nil
-	STATE.LastArrowSig = ""
-	STATE.MissingResultSince = 0
+	ClientCtx.LastKey = key
+	ClientCtx.SearchGen += 1
+	local myGen = ClientCtx.SearchGen
+	ClientCtx.CurrentResult = nil
+	ClientCtx.LastArrowSig = ""
+	ClientCtx.MissingResultSince = 0
 
-	if sess.over or not CONFIG.Enabled or STATE.Farm.resignPending or STATE.Farm.phase == "resigning" then
-		STATE.Searching = false
-		STATE.ActiveStage = nil
-		STATE.TerminalKey = ""
-		if not STATE.Farm.resignPending and STATE.Farm.phase ~= "resigning" then
+	if sess.over or not CONFIG.Enabled or ClientCtx.Farm.resignPending or ClientCtx.Farm.phase == "resigning" then
+		ClientCtx.Searching = false
+		ClientCtx.ActiveStage = nil
+		ClientCtx.TerminalKey = ""
+		if not ClientCtx.Farm.resignPending and ClientCtx.Farm.phase ~= "resigning" then
 			updateHudReadout(sess, nil, false)
 		end
 		return
 	end
 
 	if CONFIG.OnlyMyTurn and sess.myColor ~= nil and not sess:isMyTurn() then
-		STATE.Searching = false
-		STATE.ActiveStage = nil
-		STATE.TerminalKey = ""
+		ClientCtx.Searching = false
+		ClientCtx.ActiveStage = nil
+		ClientCtx.TerminalKey = ""
 		updateHudReadout(sess, nil, false)
 		return
 	end
@@ -7287,50 +7314,50 @@ triggerRecalc = function(force)
 		return #tb:legalMoves() == 0
 	end)
 	if okTerm and isTerminal then
-		STATE.TerminalKey = key
-		STATE.Searching = false
-		STATE.ActiveStage = nil
-		STATE.MissingResultSince = 0
+		ClientCtx.TerminalKey = key
+		ClientCtx.Searching = false
+		ClientCtx.ActiveStage = nil
+		ClientCtx.MissingResultSince = 0
 		updateHudReadout(sess, nil, false)
 		return
 	end
-	STATE.TerminalKey = ""
+	ClientCtx.TerminalKey = ""
 
-	STATE.Searching = true
-	STATE.SearchStartedAt = os.clock()
-	STATE.ActiveStage = nil
-	STATE.ActiveEngine = (CONFIG.EngineMode == "Luau") and "Offline Luau"
+	ClientCtx.Searching = true
+	ClientCtx.SearchStartedAt = os.clock()
+	ClientCtx.ActiveStage = nil
+	ClientCtx.ActiveEngine = (CONFIG.EngineMode == "Luau") and "Offline Luau"
 		or ((CONFIG.EngineMode == "LocalWS") and "Local Stockfish WS"
-			or ((hasVpsConfigured() and os.clock() >= STATE.VpsCooldownUntil) and "Stockfish 19 VPS" or "Stockfish Cloud"))
-	STATE.ActiveEngineKind = "thinking"
+			or ((hasVpsConfigured() and os.clock() >= ClientCtx.VpsCooldownUntil) and "Stockfish 19 VPS" or "Stockfish Cloud"))
+	ClientCtx.ActiveEngineKind = "thinking"
 	updateHudReadout(sess, nil, true)
 
 	task.spawn(function()
 		local okSolve, res = pcall(solvePosition, fen, sess, myGen, function(stageLabel)
-			if STATE.Alive and myGen == STATE.SearchGen then
-				STATE.ActiveEngine = stageLabel
+			if ClientCtx.Alive and myGen == ClientCtx.SearchGen then
+				ClientCtx.ActiveEngine = stageLabel
 				updateHudReadout(sess, nil, true)
 			end
 		end)
-		if not STATE.Alive or myGen ~= STATE.SearchGen then
+		if not ClientCtx.Alive or myGen ~= ClientCtx.SearchGen then
 			return
 		end
-		STATE.Searching = false
-		STATE.ActiveStage = nil
+		ClientCtx.Searching = false
+		ClientCtx.ActiveStage = nil
 		if not okSolve then
 			res = nil
 		end
-		STATE.CurrentResult = res
+		ClientCtx.CurrentResult = res
 		if res then
 			if sess:isMyTurn() then
 				local rawTopCp = (type(res.lines) == "table" and res.lines[1] and res.lines[1].evalCp) or res.evalCp
-				res.evalSwing = (STATE.LastEvalCp ~= nil and rawTopCp ~= nil) and math.abs(rawTopCp - STATE.LastEvalCp) or 0
-				STATE.LastEvalCp = rawTopCp
-				STATE.LastMyTurnResult = res
+				res.evalSwing = (ClientCtx.LastEvalCp ~= nil and rawTopCp ~= nil) and math.abs(rawTopCp - ClientCtx.LastEvalCp) or 0
+				ClientCtx.LastEvalCp = rawTopCp
+				ClientCtx.LastMyTurnResult = res
 
-				if res.source == "FarmBlunder" and STATE.Farm.throwArmed and STATE.Farm.lastBlunderPly ~= plyCount then
-					STATE.Farm.lastBlunderPly = plyCount
-					STATE.Farm.blunderMovesPlayed += 1
+				if res.source == "FarmBlunder" and ClientCtx.Farm.throwArmed and ClientCtx.Farm.lastBlunderPly ~= plyCount then
+					ClientCtx.Farm.lastBlunderPly = plyCount
+					ClientCtx.Farm.blunderMovesPlayed += 1
 				end
 
 				local isSfSrc = isStockfishSource(res.source)
@@ -7342,7 +7369,7 @@ triggerRecalc = function(force)
 						local sm = sb:moveFromUci(res.best)
 						if sm then
 							sb:makeMove(sm)
-							STATE.Opp.expectedByPly[plyCount + 2] = {
+							ClientCtx.Opp.expectedByPly[plyCount + 2] = {
 								uci = res.ponder,
 								myUci = res.best,
 								myCapture = res.isCapture == true,
@@ -7357,32 +7384,32 @@ triggerRecalc = function(force)
 				-- Opponent Blunder Check: gated on ply >= 9, Stockfish-only prev+cur sources, oppUci ~= exp.uci, and rolling capped penalty
 				if sess.kind == "online" and sess.myColor and isSfSrc and rawTopCp ~= nil and res.mate == nil then
 					local myEvalNow = rawTopCp * sess.myColor
-					local prevMe = STATE.Opp.lastEvalForMe
-					local prevSf = isStockfishSource(STATE.Opp.lastEvalSource)
+					local prevMe = ClientCtx.Opp.lastEvalForMe
+					local prevSf = isStockfishSource(ClientCtx.Opp.lastEvalSource)
 					if plyCount >= 9 and prevSf and prevMe ~= nil and math.abs(prevMe) < 500 and (myEvalNow - prevMe) >= 200 then
 						local oppUci = (type(sess.ucis) == "table" and plyCount >= 1) and sess.ucis[plyCount] or nil
-						local oppExp = STATE.Opp.expectedByPly[plyCount]
+						local oppExp = ClientCtx.Opp.expectedByPly[plyCount]
 						local matchedExp = (type(oppExp) == "table" and oppExp.uci ~= nil and oppUci == oppExp.uci)
 						if not matchedExp then
-							STATE.Opp.blunders = (STATE.Opp.blunders or 0) + 1
-							STATE.Opp.blunderPenalty = math.min(56, (STATE.Opp.blunderPenalty or 0) + 28)
-							STATE.Opp.streak = 0
+							ClientCtx.Opp.blunders = (ClientCtx.Opp.blunders or 0) + 1
+							ClientCtx.Opp.blunderPenalty = math.min(56, (ClientCtx.Opp.blunderPenalty or 0) + 28)
+							ClientCtx.Opp.streak = 0
 							recomputeOpponentSuspicion()
 							setUiLabel("OpponentLabel", formatOpponentLabel(sess))
 						end
 					end
-					STATE.Opp.lastEvalForMe = myEvalNow
-					STATE.Opp.lastEvalSource = res.source
+					ClientCtx.Opp.lastEvalForMe = myEvalNow
+					ClientCtx.Opp.lastEvalSource = res.source
 				end
 			end
-			STATE.ActiveEngine = res.engineLabel or res.source or CONFIG.EngineMode
-			STATE.ActiveEngineKind = res.engineKind or "stockfish"
-			STATE.MissingResultSince = 0
+			ClientCtx.ActiveEngine = res.engineLabel or res.source or CONFIG.EngineMode
+			ClientCtx.ActiveEngineKind = res.engineKind or "stockfish"
+			ClientCtx.MissingResultSince = 0
 		end
-		STATE.LastArrowSig = ""
+		ClientCtx.LastArrowSig = ""
 		updateHudReadout(sess, res, false)
 
-		if res and CONFIG.AutoPlay and STATE.LastAutoKey ~= key then
+		if res and CONFIG.AutoPlay and ClientCtx.LastAutoKey ~= key then
 			performSafeAutoMove(sess, res, key)
 		end
 	end)
@@ -7391,7 +7418,7 @@ end
 -- Multi-Layer Stuck-Protection Watchdogs (guarantees solver & AutoPlay never freeze)
 local function tickWatchdogs(app, sess, now)
 	if not app or not sess or sess.kind == "idle" or sess.over then
-		STATE.MissingResultSince = 0
+		ClientCtx.MissingResultSince = 0
 		return
 	end
 
@@ -7401,74 +7428,74 @@ local function tickWatchdogs(app, sess, now)
 	-- When a live online/tournament game starts while sitting on the Tournament/Home page (keepTourPanel),
 	-- switch to the game board automatically if Auto Play is ON so move 1 never times out hidden behind the bracket!
 	if CONFIG.AutoPlay and sess.kind == "online" and sess:isMyTurn() and app.pages and app.pages.current ~= "game" then
-		if (now - STATE.SessionStartedAt) >= 0.35 and (now - STATE.LastPageSwitchAt) >= 2.0 and type(app.pages.show) == "function" then
-			STATE.LastPageSwitchAt = now
+		if (now - ClientCtx.SessionStartedAt) >= 0.35 and (now - ClientCtx.LastPageSwitchAt) >= 2.0 and type(app.pages.show) == "function" then
+			ClientCtx.LastPageSwitchAt = now
 			pcall(app.pages.show, "game")
 		end
 	end
 
 	-- 1. Hard Search Timeout Watchdog (aligned above VPS+Cloud+Luau chain; penalizes ONLY stalled ActiveStage)
-	if STATE.Searching then
-		local maxWait = (CONFIG.AntiEngineTurbo and STATE.Opp.turboActive) and 3.5 or 6.0
-		if STATE.SearchStartedAt > 0 and (now - STATE.SearchStartedAt) > maxWait then
-			local stalledStage = STATE.ActiveStage
-			STATE.SearchGen += 1
-			STATE.Searching = false
-			STATE.ActiveStage = nil
+	if ClientCtx.Searching then
+		local maxWait = (CONFIG.AntiEngineTurbo and ClientCtx.Opp.turboActive) and 3.5 or 6.0
+		if ClientCtx.SearchStartedAt > 0 and (now - ClientCtx.SearchStartedAt) > maxWait then
+			local stalledStage = ClientCtx.ActiveStage
+			ClientCtx.SearchGen += 1
+			ClientCtx.Searching = false
+			ClientCtx.ActiveStage = nil
 			if stalledStage == "vps" then
-				STATE.VpsFailStreak += 1
-				if STATE.VpsFailStreak >= 2 then
-					STATE.VpsCooldownUntil = now + 12
+				ClientCtx.VpsFailStreak += 1
+				if ClientCtx.VpsFailStreak >= 2 then
+					ClientCtx.VpsCooldownUntil = now + 12
 				end
 			elseif stalledStage == "cloud" then
-				STATE.SfFailStreak += 1
-				if STATE.SfFailStreak >= 2 then
-					STATE.SfCooldownUntil = now + 15
+				ClientCtx.SfFailStreak += 1
+				if ClientCtx.SfFailStreak >= 2 then
+					ClientCtx.SfCooldownUntil = now + 15
 				end
 			end
-			STATE.LastKey = ""
+			ClientCtx.LastKey = ""
 			triggerRecalc(true)
 			return
 		end
 	end
 
 	-- 2. Empty-Result Recovery Watchdog (skips terminal checkmate/stalemate plies!)
-	if needMove and (not STATE.Searching) and STATE.CurrentResult == nil and STATE.TerminalKey ~= STATE.LastKey then
-		if STATE.MissingResultSince == 0 then
-			STATE.MissingResultSince = now
-		elseif (now - STATE.MissingResultSince) >= 0.75 then
-			STATE.MissingResultSince = 0
-			STATE.LastKey = ""
+	if needMove and (not ClientCtx.Searching) and ClientCtx.CurrentResult == nil and ClientCtx.TerminalKey ~= ClientCtx.LastKey then
+		if ClientCtx.MissingResultSince == 0 then
+			ClientCtx.MissingResultSince = now
+		elseif (now - ClientCtx.MissingResultSince) >= 0.75 then
+			ClientCtx.MissingResultSince = 0
+			ClientCtx.LastKey = ""
 			triggerRecalc(true)
 			return
 		end
 	else
-		STATE.MissingResultSince = 0
+		ClientCtx.MissingResultSince = 0
 	end
 
 	-- 3. AutoPlay Deadlock Watchdog (clears stale AutoPending & bumps AutoGen so old coroutines cannot clobber)
-	if STATE.AutoPending then
-		local maxPending = math.max((STATE.AutoExpectedWait or 0) + 5.0, math.max(CONFIG.AutoDelayMin or 1, CONFIG.AutoDelayMax or 5) + 5.5)
-		if STATE.AutoPendingAt > 0 and (now - STATE.AutoPendingAt) > maxPending then
-			STATE.AutoGen += 1
-			STATE.AutoPending = false
-			STATE.AutoExpectedWait = 0
-			STATE.LastAutoKey = ""
+	if ClientCtx.AutoPending then
+		local maxPending = math.max((ClientCtx.AutoExpectedWait or 0) + 5.0, math.max(CONFIG.AutoDelayMin or 1, CONFIG.AutoDelayMax or 5) + 5.5)
+		if ClientCtx.AutoPendingAt > 0 and (now - ClientCtx.AutoPendingAt) > maxPending then
+			ClientCtx.AutoGen += 1
+			ClientCtx.AutoPending = false
+			ClientCtx.AutoExpectedWait = 0
+			ClientCtx.LastAutoKey = ""
 		end
-	elseif CONFIG.AutoPlay and STATE.CurrentResult and sess:isMyTurn() and STATE.LastAutoKey ~= STATE.LastKey then
+	elseif CONFIG.AutoPlay and ClientCtx.CurrentResult and sess:isMyTurn() and ClientCtx.LastAutoKey ~= ClientCtx.LastKey then
 		-- 4. Missed AutoPlay Turn Trigger
-		performSafeAutoMove(sess, STATE.CurrentResult, STATE.LastKey)
+		performSafeAutoMove(sess, ClientCtx.CurrentResult, ClientCtx.LastKey)
 	end
 end
 
--- Cross-Server Teleport Persistence (re-queues BeverlyHub & flushes Farm state on RoChess match teleports)
+-- Cross-Server Teleport Persistence (re-queues BeverlyHub & flushes Farm ClientCtx on RoChess match teleports)
 if LocalPlayer and LocalPlayer.OnTeleport then
 	trackConn(LocalPlayer.OnTeleport:Connect(function(tpState)
-		if not STATE.Alive then
+		if not ClientCtx.Alive then
 			return
 		end
 		if tpState == Enum.TeleportState.Failed then
-			STATE.TeleportQueued = false
+			ClientCtx.TeleportQueued = false
 			return
 		end
 		-- v2.1.0 Fix #3: handle RequestedFromServer (server-initiated TeleportAsync) + Started/InProgress
@@ -7479,11 +7506,11 @@ if LocalPlayer and LocalPlayer.OnTeleport then
 			if Farm.saveState then
 				Farm.saveState(true)
 			end
-			if CONFIG.AutoReloadOnTeleport and not STATE.TeleportQueued and type(queueOnTeleport) == "function" then
-				STATE.TeleportQueued = true
+			if CONFIG.AutoReloadOnTeleport and not ClientCtx.TeleportQueued and type(queueOnTeleport) == "function" then
+				ClientCtx.TeleportQueued = true
 				local okQ = pcall(queueOnTeleport, getTeleportLoaderSource())
 				if not okQ then
-					STATE.TeleportQueued = false
+					ClientCtx.TeleportQueued = false
 				end
 			end
 		end
@@ -7495,18 +7522,21 @@ local unloading = false
 cleanup = function()
 	if unloading then return end
 	unloading = true
-	STATE.Alive = false
-	STATE.SearchGen += 1
-	STATE.AutoGen += 1
-	STATE.Farm.resignGen += 1
+	ClientCtx.Alive = false
+	ClientCtx.Unloaded = true
+	-- Bump the epoch so any surviving loop exits on its next tick
+	rawset(globalEnv, "__RoChessSessionEpoch", (tonumber(rawget(globalEnv, "__RoChessSessionEpoch")) or 0) + 1)
+	ClientCtx.SearchGen += 1
+	ClientCtx.AutoGen += 1
+	ClientCtx.Farm.resignGen += 1
 	if Farm.saveState then
 		Farm.saveState(false)
 	end
 	cancelPrefetchState()
-	for _, conn in ipairs(STATE.Connections) do
+	for _, conn in ipairs(ClientCtx.Connections) do
 		pcall(function() conn:Disconnect() end)
 	end
-	table.clear(STATE.Connections)
+	table.clear(ClientCtx.Connections)
 	clearArrows()
 	pcall(function() overlayGui:Destroy() end)
 	if arrowHeadImageObj then
@@ -7522,7 +7552,7 @@ end
 globalEnv.__RoChessHubCleanup = cleanup
 Library:OnUnload(cleanup)
 
--- Startup (persistent retry while STATE.Alive) & Per-Frame Ply Watcher + 0.10s Periodic Loop
+-- Startup (persistent retry while ClientCtx.Alive) & Per-Frame Ply Watcher + 0.10s Periodic Loop
 task.spawn(function()
 	-- Yield 1 frame so SaveManager autoload deferred callbacks settle before initial recalc
 	task.wait()
@@ -7531,20 +7561,20 @@ task.spawn(function()
 	syncConfigFromUI()
 
 	local tries = 0
-	while STATE.Alive and not connectToRoChess() do
+	while ClientCtx.Alive and not connectToRoChess() do
 		tries += 1
 		if tries == 20 then
 			setUiLabel("MatchLabel", "Match: Waiting for RoChess client...")
 		end
 		task.wait(tries <= 20 and 0.25 or 1.0)
 	end
-	if not STATE.Alive or not STATE.App then
+	if not ClientCtx.Alive or not ClientCtx.App then
 		return
 	end
 
-	STATE.Board = STATE.App.board
-	if Farm.refreshUi then Farm.refreshUi(STATE.App, STATE.App.session) end
-	updateHudReadout(STATE.App.session, nil, false)
+	ClientCtx.Board = ClientCtx.App.board
+	if Farm.refreshUi then Farm.refreshUi(ClientCtx.App, ClientCtx.App.session) end
+	updateHudReadout(ClientCtx.App.session, nil, false)
 	triggerRecalc(true)
 
 	local lastCheck = 0
@@ -7553,9 +7583,9 @@ task.spawn(function()
 	local lastFrameTurn = nil
 
 	trackConn(RunService.RenderStepped:Connect(function()
-		if not STATE.Alive then return end
-		local app = STATE.App
-		STATE.Board = app and app.board
+		if not ClientCtx.Alive then return end
+		local app = ClientCtx.App
+		ClientCtx.Board = app and app.board
 		renderOverlay()
 		local now = os.clock()
 		local sess = app and app.session
@@ -7587,7 +7617,7 @@ task.spawn(function()
 			-- Live-refresh Coach speech & mood every ~0.35s so clock/breather/draw callouts stay fresh
 			if HUD.root and HUD.root.Visible and (now - (HUD.lastFyiAt or 0)) >= 0.35 then
 				HUD.lastFyiAt = now
-				local mood, msg, fyiCol = computeLiveFyi(sess, STATE.CurrentResult, STATE.Searching)
+				local mood, msg, fyiCol = computeLiveFyi(sess, ClientCtx.CurrentResult, ClientCtx.Searching)
 				HUD.say(msg, mood, fyiCol)
 			end
 		end

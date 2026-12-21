@@ -1,0 +1,8 @@
+std = "rc"
+
+[lints]
+global_usage = "allow"
+multiple_statements = "allow"
+shadowing = "allow"
+incorrect_standard_library_use = "allow"
+undefined_variable = "allow"

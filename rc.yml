@@ -1,0 +1,49 @@
+---
+base: roblox
+name: r51
+globals:
+  getgenv:
+    args:
+      - type: "..."
+  setthreadidentity:
+    args:
+      - type: number
+  getthreadidentity:
+    args: []
+  isfolder:
+    args:
+      - type: string
+  makefolder:
+    args:
+      - type: string
+  writefile:
+    args:
+      - type: string
+      - type: string
+  readfile:
+    args:
+      - type: string
+  isfile:
+    args:
+      - type: string
+  getcustomasset:
+    args:
+      - type: string
+  base64_decode:
+    args:
+      - type: string
+  setclipboard:
+    args:
+      - type: string
+  hookfunction:
+    args:
+      - type: function
+      - type: function
+  checkcaller:
+    args: []
+  getconnections:
+    args:
+      - type: any
+  newcclosure:
+    args:
+      - type: function
