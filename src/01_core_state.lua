@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-	BeverlyHub v2.4.0 — RoChess!
+	BeverlyHub v2.6.0 — RoChess!
 	Hybrid Chess Engine (Stockfish 19 VPS + Cloud + Independent Offline Luau Engine)
 	RoChess-Native Coach HUD, Broadcast Eval Bar, Spectator Turbo Guard & Auto Next Puzzle
 ]]
@@ -34,7 +34,7 @@ local LIB_REV = "326e5a3"
 local LIB_BASE = "https://raw.githubusercontent.com/bevankeren/BeverlyLIB/" .. LIB_REV .. "/"
 local LIB_REPO = "https://raw.githubusercontent.com/bevankeren/BeverlyLIB/refs/heads/main/"
 local REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/bevankeren/rochess/main/rochess.lua"
-local HUB_VERSION = "2.5.0"
+local HUB_VERSION = "2.6.0"
 
 -- ============================================================================
 -- 1. CONFIGURATION & RUNTIME ClientCtx
@@ -45,7 +45,7 @@ local CONFIG = {
 	PlayStyle = "GM", -- "Full" | "SuperGM" | "GM" | "Master"
 	AutoAdapt = true, -- Dynamic Auto-Adapt Strength against strong/engine opponents or worse evals
 	StockfishDepth = 15, -- 8..18 (VPS SF19 supports up to 18; stockfish.online clamps to 15)
-	LuauMaxDepth = 6, -- 3..8
+	LuauMaxDepth = 24, -- 3..30; a ceiling, the time budget normally stops the search first
 	LuauTimeBudget = 0.55, -- seconds
 	VpsApiUrl = "https://recipes-est-bowl-ones.trycloudflare.com",
 	VpsApiKey = "bh_sf19_rochess_7c9a4e2f",
@@ -88,6 +88,42 @@ if type(setthreadidentity) == "function" then
 	pcall(setthreadidentity, 8)
 end
 
+
+-- ---------------------------------------------------------------------------
+-- Version guard (beverlybuild section 5)
+-- The place identity is checked before the library loads or any hook installs.
+-- A mismatch warns loudly and can be permanently opted out of per device.
+-- ---------------------------------------------------------------------------
+do
+    -- Measured live on 2026-12-25. The game id covers every place the experience teleports to.
+    local EXPECTED_GAME = 10773907070
+    local VERIFIED_PLACE = 130878180532794
+    local VERIFIED_PLACE_VERSION = 676
+    local PROJECT_SLUG = "BeverlyHub/RoChess"
+    local PROJECT_NAME = "RoChess"
+
+    local function optedOut()
+        local g = (type(getgenv) == "function" and getgenv()) or _G
+        if g.DisableVersionCheck == true then return true end
+        local flagPath = "Fluffy/" .. PROJECT_SLUG .. "/disable_version_check.txt"
+        if type(isfile) == "function" then
+            local ok, present = pcall(isfile, flagPath)
+            if ok and present then return true end
+        end
+        return false
+    end
+
+    local mismatch = nil
+    if game.GameId ~= EXPECTED_GAME then
+        mismatch = ("running game %s, verified for %s"):format(tostring(game.GameId), tostring(EXPECTED_GAME))
+    elseif game.PlaceId == VERIFIED_PLACE and game.PlaceVersion ~= VERIFIED_PLACE_VERSION then
+        mismatch = ("place version %s, verified on %d"):format(tostring(game.PlaceVersion), VERIFIED_PLACE_VERSION)
+    end
+    if mismatch and not optedOut() then
+        warn(("[Fluffy %s] %s. Re-check the board hooks for this build, or create "
+            .. "Fluffy/%s/disable_version_check.txt to silence this."):format(PROJECT_NAME, mismatch, PROJECT_SLUG))
+    end
+end
 local ClientCtx = {
 	Alive = true,
 	EPOCH = EPOCH,

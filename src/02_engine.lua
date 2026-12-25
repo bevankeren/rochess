@@ -3,7 +3,6 @@
 local PureChess = {}
 do
 	local band = bit32.band
-	local bxor = bit32.bxor
 	local extract = bit32.extract
 	local abs = math.abs
 	local floor = math.floor
@@ -55,35 +54,10 @@ do
 	CASTLE_MASK[96] = 3 -- e8
 	CASTLE_MASK[99] = 11 -- h8
 
-	-- Zobrist Keys (deterministic)
-	local zRng = Random.new(20261125)
-	local Z_PC1 = table.create(13 * 120, 0)
-	local Z_PC2 = table.create(13 * 120, 0)
-	for p = -6, 6 do
-		for sq = 1, 120 do
-			local k = (p + 6) * 120 + sq
-			Z_PC1[k] = zRng:NextInteger(0, 2147483647)
-			Z_PC2[k] = zRng:NextInteger(0, 2147483647)
-		end
-	end
-	local Z_SIDE1 = zRng:NextInteger(0, 2147483647)
-	local Z_SIDE2 = zRng:NextInteger(0, 2147483647)
-	local Z_CASTLE1, Z_CASTLE2 = {}, {}
-	for c = 0, 15 do
-		Z_CASTLE1[c] = zRng:NextInteger(0, 2147483647)
-		Z_CASTLE2[c] = zRng:NextInteger(0, 2147483647)
-	end
-	local Z_EP1, Z_EP2 = {}, {}
-	for f = 0, 7 do
-		Z_EP1[f] = zRng:NextInteger(0, 2147483647)
-		Z_EP2[f] = zRng:NextInteger(0, 2147483647)
-	end
-
 	-- PeSTO Tapered Evaluation Tables (MG & EG, a8=1 .. h1=64)
 	local MG_VAL = { 82, 337, 365, 477, 1025, 0 }
 	local EG_VAL = { 94, 281, 297, 512, 936, 0 }
 	local PHASE_W = { 0, 1, 1, 2, 4, 0 }
-	local MVV_VAL = { 100, 320, 330, 500, 900, 20000 }
 
 	local MG_PST = {
 		{ -- Pawn
@@ -212,47 +186,14 @@ do
 			halfmove = 0,
 			fullmove = 1,
 			ply = 0,
-			h1 = 0,
-			h2 = 0,
 			uMove = {},
 			uCap = {},
 			uCastle = {},
 			uEp = {},
 			uHalf = {},
-			uH1 = {},
-			uH2 = {},
-			posH1 = {},
-			posH2 = {},
 		}, Board)
 		self:loadFen(fen or "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
 		return self
-	end
-
-	function Board:computeHash()
-		local h1, h2 = 0, 0
-		local b = self.board
-		for i = 1, 64 do
-			local sq = SQUARES[i]
-			local pc = b[sq]
-			if pc ~= 0 then
-				local k = (pc + 6) * 120 + sq
-				h1 = bxor(h1, Z_PC1[k])
-				h2 = bxor(h2, Z_PC2[k])
-			end
-		end
-		if self.side == -1 then
-			h1 = bxor(h1, Z_SIDE1)
-			h2 = bxor(h2, Z_SIDE2)
-		end
-		h1 = bxor(h1, Z_CASTLE1[self.castling])
-		h2 = bxor(h2, Z_CASTLE2[self.castling])
-		if self.ep ~= 0 then
-			local f = (self.ep - 2) % 10
-			h1 = bxor(h1, Z_EP1[f])
-			h2 = bxor(h2, Z_EP2[f])
-		end
-		self.h1 = h1
-		self.h2 = h2
 	end
 
 	function Board:loadFen(fen)
@@ -311,9 +252,6 @@ do
 		self.halfmove = tonumber(parts[5]) or 0
 		self.fullmove = tonumber(parts[6]) or 1
 		self.ply = 0
-		self:computeHash()
-		self.posH1[0] = self.h1
-		self.posH2[0] = self.h2
 	end
 
 	function Board:getFen()
@@ -583,79 +521,33 @@ do
 		self.uCastle[ply] = self.castling
 		self.uEp[ply] = self.ep
 		self.uHalf[ply] = self.halfmove
-		self.uH1[ply] = self.h1
-		self.uH2[ply] = self.h2
-
-		local h1, h2 = self.h1, self.h2
-		if self.ep ~= 0 then
-			local f = (self.ep - 2) % 10
-			h1 = bxor(h1, Z_EP1[f])
-			h2 = bxor(h2, Z_EP2[f])
-			self.ep = 0
-		end
-		h1 = bxor(h1, Z_CASTLE1[self.castling])
-		h2 = bxor(h2, Z_CASTLE2[self.castling])
+		self.ep = 0
 
 		local pc = b[fromSq]
-		local kFrom = (pc + 6) * 120 + fromSq
-		h1 = bxor(h1, Z_PC1[kFrom])
-		h2 = bxor(h2, Z_PC2[kFrom])
 		b[fromSq] = EMPTY
-
-		if cap ~= EMPTY then
-			local kCap = (cap + 6) * 120 + toSq
-			h1 = bxor(h1, Z_PC1[kCap])
-			h2 = bxor(h2, Z_PC2[kCap])
-		end
-
-		local placed = (promo ~= 0) and (promo * side) or pc
-		b[toSq] = placed
-		local kTo = (placed + 6) * 120 + toSq
-		h1 = bxor(h1, Z_PC1[kTo])
-		h2 = bxor(h2, Z_PC2[kTo])
+		b[toSq] = (promo ~= 0) and (promo * side) or pc
 
 		if abs(pc) == KING then
 			self.kingSq[side] = toSq
 		end
 
 		if flag == F_EP then
-			local capSq = toSq - side * 10
-			local epPc = b[capSq]
-			b[capSq] = EMPTY
-			local kEp = (epPc + 6) * 120 + capSq
-			h1 = bxor(h1, Z_PC1[kEp])
-			h2 = bxor(h2, Z_PC2[kEp])
+			b[toSq - side * 10] = EMPTY
 		elseif flag == F_DOUBLE then
 			self.ep = fromSq + side * 10
-			local f = (self.ep - 2) % 10
-			h1 = bxor(h1, Z_EP1[f])
-			h2 = bxor(h2, Z_EP2[f])
 		elseif flag == F_OO then
 			local rFrom = (side == 1) and 29 or 99
 			local rTo = (side == 1) and 27 or 97
-			local rk = b[rFrom]
+			b[rTo] = b[rFrom]
 			b[rFrom] = EMPTY
-			b[rTo] = rk
-			local k1 = (rk + 6) * 120 + rFrom
-			local k2 = (rk + 6) * 120 + rTo
-			h1 = bxor(h1, bxor(Z_PC1[k1], Z_PC1[k2]))
-			h2 = bxor(h2, bxor(Z_PC2[k1], Z_PC2[k2]))
 		elseif flag == F_OOO then
 			local rFrom = (side == 1) and 22 or 92
 			local rTo = (side == 1) and 25 or 95
-			local rk = b[rFrom]
+			b[rTo] = b[rFrom]
 			b[rFrom] = EMPTY
-			b[rTo] = rk
-			local k1 = (rk + 6) * 120 + rFrom
-			local k2 = (rk + 6) * 120 + rTo
-			h1 = bxor(h1, bxor(Z_PC1[k1], Z_PC1[k2]))
-			h2 = bxor(h2, bxor(Z_PC2[k1], Z_PC2[k2]))
 		end
 
 		self.castling = band(self.castling, band(CASTLE_MASK[fromSq], CASTLE_MASK[toSq]))
-		h1 = bxor(h1, Z_CASTLE1[self.castling])
-		h2 = bxor(h2, Z_CASTLE2[self.castling])
-
 		if abs(pc) == PAWN or cap ~= EMPTY or flag == F_EP then
 			self.halfmove = 0
 		else
@@ -664,12 +556,7 @@ do
 		if side == -1 then
 			self.fullmove += 1
 		end
-
 		self.side = -side
-		self.h1 = bxor(h1, Z_SIDE1)
-		self.h2 = bxor(h2, Z_SIDE2)
-		self.posH1[ply] = self.h1
-		self.posH2[ply] = self.h2
 	end
 
 	function Board:undoMove()
@@ -710,43 +597,9 @@ do
 		self.castling = self.uCastle[ply]
 		self.ep = self.uEp[ply]
 		self.halfmove = self.uHalf[ply]
-		self.h1 = self.uH1[ply]
-		self.h2 = self.uH2[ply]
 		if side == -1 then
 			self.fullmove -= 1
 		end
-	end
-
-	function Board:makeNull()
-		local ply = self.ply + 1
-		self.ply = ply
-		self.uMove[ply] = 0
-		self.uCap[ply] = 0
-		self.uCastle[ply] = self.castling
-		self.uEp[ply] = self.ep
-		self.uHalf[ply] = self.halfmove
-		self.uH1[ply] = self.h1
-		self.uH2[ply] = self.h2
-		if self.ep ~= 0 then
-			local f = (self.ep - 2) % 10
-			self.h1 = bxor(self.h1, Z_EP1[f])
-			self.h2 = bxor(self.h2, Z_EP2[f])
-			self.ep = 0
-		end
-		self.side = -self.side
-		self.h1 = bxor(self.h1, Z_SIDE1)
-		self.h2 = bxor(self.h2, Z_SIDE2)
-		self.posH1[ply] = self.h1
-		self.posH2[ply] = self.h2
-	end
-
-	function Board:undoNull()
-		local ply = self.ply
-		self.ply = ply - 1
-		self.side = -self.side
-		self.ep = self.uEp[ply]
-		self.h1 = self.uH1[ply]
-		self.h2 = self.uH2[ply]
 	end
 
 	function Board:legalMoves()
@@ -778,32 +631,6 @@ do
 			end
 		end
 		return nil
-	end
-
-	function Board:applyUciFast(uci)
-		if type(uci) ~= "string" or #uci < 4 then return false end
-		local fromSq = PureChess.algToSq(string.sub(uci, 1, 2))
-		local toSq = PureChess.algToSq(string.sub(uci, 3, 4))
-		if not fromSq or not toSq then return false end
-		local pc = self.board[fromSq]
-		if pc == EMPTY or pc == OFF or (pc > 0) ~= (self.side > 0) then
-			return false
-		end
-		local pt = abs(pc)
-		local promoCh = string.lower(string.sub(uci, 5, 5))
-		local promo = (promoCh ~= "") and (CHAR_TO_PIECE[promoCh] or 0) or 0
-		local flag = F_NONE
-		if pt == KING and abs(toSq - fromSq) == 2 then
-			flag = (toSq > fromSq) and F_OO or F_OOO
-		elseif pt == PAWN then
-			if abs(toSq - fromSq) == 20 then
-				flag = F_DOUBLE
-			elseif toSq == self.ep and self.ep ~= 0 then
-				flag = F_EP
-			end
-		end
-		self:makeMove(encodeMove(fromSq, toSq, promo, flag))
-		return true
 	end
 
 	function Board:moveToSan(m)
@@ -952,462 +779,33 @@ do
 		return score * self.side
 	end
 
-	function Board:hasNonPawnMaterial()
-		local b = self.board
-		local side = self.side
-		for i = 1, 64 do
-			local pc = b[SQUARES[i]]
-			if pc ~= 0 and (pc > 0) == (side > 0) then
-				local pt = abs(pc)
-				if pt >= KNIGHT and pt <= QUEEN then
-					return true
-				end
-			end
-		end
-		return false
-	end
-
-	-- Fixed-size Transposition Table (32,768 slots)
-	local TT_SIZE = 32768
-	local TT_MASK = TT_SIZE - 1
-	local ttH1 = table.create(TT_SIZE, -1)
-	local ttH2 = table.create(TT_SIZE, 0)
-	local ttDepth = table.create(TT_SIZE, -1)
-	local ttScore = table.create(TT_SIZE, 0)
-	local ttFlag = table.create(TT_SIZE, 0) -- 1=EXACT, 2=LOWER, 3=UPPER
-	local ttMove = table.create(TT_SIZE, 0)
-
-	function PureChess.clearTT()
-		for i = 1, TT_SIZE do
-			ttH1[i] = -1
-		end
-	end
-
 	local function fen4(fen)
 		local p = string.split(fen, " ")
 		return (p[1] or "") .. " " .. (p[2] or "w") .. " " .. (p[3] or "-") .. " " .. (p[4] or "-")
 	end
 
-	function PureChess.search(fen, maxDepth, timeBudget, cancelFn, recentUcis)
-		local t0 = os.clock()
-		local board = PureChess.new(fen)
-
-		-- Opening book instant lookup
+	-- Instant opening-book move in the same result shape as a search, or nil
+	function PureChess.bookMove(board, fen)
 		local bookList = BOOK[fen4(fen)]
-		if bookList and #bookList > 0 then
-			local pick = bookList[math.random(1, #bookList)]
-			local bm = board:moveFromUci(pick)
-			if bm then
-				return {
-					best = pick,
-					ponder = nil,
-					evalCp = 25 * board.side,
-					mate = nil,
-					depth = 0,
-					nodes = 0,
-					ms = 1,
-					pv = { pick },
-					san = board:moveToSan(bm),
-					source = "Book",
-				}
-			end
-		end
-
-		-- Precompute reversible game-history hashes so won endgames avoid 3-fold draws
-		local histH1, histH2 = {}, {}
-		local histCount = 0
-		if type(recentUcis) == "table" then
-			if type(recentUcis.h1) == "table" and type(recentUcis.h2) == "table" then
-				for i = 1, #recentUcis.h1 do
-					histCount += 1
-					histH1[histCount] = recentUcis.h1[i]
-					histH2[histCount] = recentUcis.h2[i]
-				end
-			elseif #recentUcis > 0 and board.halfmove > 0 then
-				local hb = PureChess.new()
-				local okReplay = true
-				for i = 1, #recentUcis do
-					if not hb:applyUciFast(recentUcis[i]) then
-						okReplay = false
-						break
-					end
-				end
-				if okReplay and hb.h1 == board.h1 and hb.h2 == board.h2 then
-					local startP = math.max(0, hb.ply - hb.halfmove)
-					for p = startP, hb.ply - 1 do
-						histCount += 1
-						histH1[histCount] = hb.posH1[p]
-						histH2[histCount] = hb.posH2[p]
-					end
-				end
-			end
-		end
-
-		local deadline = t0 + (timeBudget or 0.55)
-		local maxD = math.clamp(maxDepth or 6, 1, 10)
-		local nodes = 0
-		local aborted = false
-		local lastYield = t0
-		local killers1 = table.create(64, 0)
-		local killers2 = table.create(64, 0)
-		local history = {}
-		local iterBestMove = 0
-		local iterBestScore = -INF
-
-		local function checkStop()
-			if cancelFn and cancelFn() then
-				aborted = true
-				return true
-			end
-			local now = os.clock()
-			if now >= deadline then
-				aborted = true
-				return true
-			end
-			if now - lastYield >= 0.012 then
-				lastYield = now
-				task.wait()
-				if cancelFn and cancelFn() then
-					aborted = true
-					return true
-				end
-				if os.clock() >= deadline then
-					aborted = true
-					return true
-				end
-			end
-			return false
-		end
-
-		local function scoreMove(m, ttM, ply)
-			if m == ttM then return 10000000 end
-			local toSq = extract(m, 7, 7)
-			local promo = extract(m, 14, 3)
-			local flag = extract(m, 17, 3)
-			local cap = board.board[toSq]
-			if cap ~= EMPTY or flag == F_EP then
-				local victim = (flag == F_EP) and PAWN or abs(cap)
-				local attacker = abs(board.board[band(m, 127)])
-				return 1000000 + MVV_VAL[victim] * 10 - attacker
-			end
-			if promo ~= 0 then
-				return 900000 + MVV_VAL[promo]
-			end
-			if m == killers1[ply] then return 800000 end
-			if m == killers2[ply] then return 750000 end
-			return history[band(m, 16383)] or 0
-		end
-
-		local function pickBest(moves, scores, startIdx, count)
-			local bestI = startIdx
-			local bestS = scores[startIdx]
-			for j = startIdx + 1, count do
-				if scores[j] > bestS then
-					bestS = scores[j]
-					bestI = j
-				end
-			end
-			if bestI ~= startIdx then
-				moves[startIdx], moves[bestI] = moves[bestI], moves[startIdx]
-				scores[startIdx], scores[bestI] = scores[bestI], scores[startIdx]
-			end
-			return moves[startIdx]
-		end
-
-		local function qsearch(alpha, beta, ply)
-			nodes += 1
-			if band(nodes, 511) == 0 and checkStop() then
-				return 0
-			end
-			if ply >= 60 then
-				return board:evaluate()
-			end
-			local inChk = board:inCheck()
-			if not inChk then
-				local standPat = board:evaluate()
-				if standPat >= beta then
-					return beta
-				end
-				if standPat > alpha then
-					alpha = standPat
-				end
-			end
-
-			local moves = {}
-			local cnt = board:genPseudo(moves, not inChk)
-			if cnt == 0 then
-				return inChk and (-MATE + ply) or alpha
-			end
-			local scores = table.create(cnt, 0)
-			for i = 1, cnt do
-				scores[i] = scoreMove(moves[i], 0, ply)
-			end
-
-			local side = board.side
-			local legalCount = 0
-			for i = 1, cnt do
-				local m = pickBest(moves, scores, i, cnt)
-				board:makeMove(m)
-				if not board:isAttacked(board.kingSq[side], -side) then
-					legalCount += 1
-					local sc = -qsearch(-beta, -alpha, ply + 1)
-					board:undoMove()
-					if aborted then return 0 end
-					if sc >= beta then return beta end
-					if sc > alpha then alpha = sc end
-				else
-					board:undoMove()
-				end
-			end
-			if inChk and legalCount == 0 then
-				return -MATE + ply
-			end
-			return alpha
-		end
-
-		local function isRepetition()
-			local curPly = board.ply
-			local limit = math.max(0, curPly - board.halfmove)
-			local ch1, ch2 = board.h1, board.h2
-			for p = curPly - 2, limit, -2 do
-				if board.posH1[p] == ch1 and board.posH2[p] == ch2 then
-					return true
-				end
-			end
-			if histCount > 0 then
-				for i = 1, histCount do
-					if histH1[i] == ch1 and histH2[i] == ch2 then
-						return true
-					end
-				end
-			end
-			return false
-		end
-
-		local function negamax(depth, alpha, beta, ply, allowNull)
-			nodes += 1
-			if band(nodes, 511) == 0 and checkStop() then
-				return 0
-			end
-			if ply >= 60 then
-				return board:evaluate()
-			end
-			if ply > 0 and (board.halfmove >= 100 or isRepetition()) then
-				return 0
-			end
-
-			local inChk = board:inCheck()
-			if inChk then
-				depth += 1
-			end
-			if depth <= 0 then
-				return qsearch(alpha, beta, ply)
-			end
-
-			local origAlpha = alpha
-			local slot = band(board.h1, TT_MASK) + 1
-			local ttM = 0
-			if ttH1[slot] == board.h1 and ttH2[slot] == board.h2 then
-				ttM = ttMove[slot]
-				if ply > 0 and ttDepth[slot] >= depth then
-					local sc = ttScore[slot]
-					if sc > MATE - 200 then sc -= ply
-					elseif sc < -MATE + 200 then sc += ply end
-					local fl = ttFlag[slot]
-					if fl == 1 then return sc
-					elseif fl == 2 and sc > alpha then alpha = sc
-					elseif fl == 3 and sc < beta then beta = sc end
-					if alpha >= beta then return sc end
-				end
-			end
-
-			-- Null-Move Pruning
-			if allowNull and not inChk and depth >= 3 and ply > 0 and board:hasNonPawnMaterial() then
-				board:makeNull()
-				local nullScore = -negamax(depth - 3, -beta, -beta + 1, ply + 1, false)
-				board:undoNull()
-				if aborted then return 0 end
-				if nullScore >= beta then
-					return beta
-				end
-			end
-
-			local moves = {}
-			local cnt = board:genPseudo(moves, false)
-			local scores = table.create(cnt, 0)
-			for i = 1, cnt do
-				scores[i] = scoreMove(moves[i], ttM, ply)
-			end
-
-			local side = board.side
-			local bestMove = 0
-			local bestScore = -INF
-			local legalCount = 0
-
-			for i = 1, cnt do
-				local m = pickBest(moves, scores, i, cnt)
-				local toSq = extract(m, 7, 7)
-				local isQuiet = (board.board[toSq] == EMPTY) and (extract(m, 14, 3) == 0) and (extract(m, 17, 3) ~= F_EP)
-
-				board:makeMove(m)
-				if not board:isAttacked(board.kingSq[side], -side) then
-					legalCount += 1
-					local sc
-					if legalCount == 1 then
-						sc = -negamax(depth - 1, -beta, -alpha, ply + 1, true)
-					else
-						-- Late Move Reduction + PVS
-						local reduction = (depth >= 3 and legalCount >= 4 and isQuiet and not inChk and not board:inCheck()) and 1 or 0
-						sc = -negamax(depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, true)
-						if sc > alpha and reduction > 0 and not aborted then
-							sc = -negamax(depth - 1, -alpha - 1, -alpha, ply + 1, true)
-						end
-						if sc > alpha and sc < beta and not aborted then
-							sc = -negamax(depth - 1, -beta, -alpha, ply + 1, true)
-						end
-					end
-					board:undoMove()
-					if aborted then return 0 end
-
-					if sc > bestScore then
-						bestScore = sc
-						bestMove = m
-						if ply == 0 then
-							iterBestMove = m
-							iterBestScore = sc
-						end
-					end
-					if sc > alpha then
-						alpha = sc
-						if alpha >= beta then
-							if isQuiet then
-								killers2[ply] = killers1[ply]
-								killers1[ply] = m
-								local hk = band(m, 16383)
-								history[hk] = math.min((history[hk] or 0) + depth * depth, 500000)
-							end
-							break
-						end
-					end
-				else
-					board:undoMove()
-				end
-			end
-
-			if legalCount == 0 then
-				return inChk and (-MATE + ply) or 0
-			end
-
-			if not aborted then
-				local storeScore = bestScore
-				if storeScore > MATE - 200 then storeScore += ply
-				elseif storeScore < -MATE + 200 then storeScore -= ply end
-				local fl = (bestScore <= origAlpha) and 3 or ((bestScore >= beta) and 2 or 1)
-				ttH1[slot] = board.h1
-				ttH2[slot] = board.h2
-				ttDepth[slot] = depth
-				ttScore[slot] = storeScore
-				ttFlag[slot] = fl
-				ttMove[slot] = bestMove
-			end
-
-			return bestScore
-		end
-
-		local function extractPv(maxLen)
-			local pv = {}
-			local seen = {}
-			local pushed = 0
-			for _ = 1, maxLen do
-				local slot = band(board.h1, TT_MASK) + 1
-				if ttH1[slot] ~= board.h1 or ttH2[slot] ~= board.h2 then break end
-				local m = ttMove[slot]
-				if m == 0 then break end
-				local sig = tostring(board.h1) .. ":" .. tostring(board.h2)
-				if seen[sig] then break end
-				seen[sig] = true
-				local valid = false
-				for _, lm in ipairs(board:legalMoves()) do
-					if lm == m then valid = true; break end
-				end
-				if not valid then break end
-				pv[#pv + 1] = PureChess.moveToUci(m)
-				board:makeMove(m)
-				pushed += 1
-			end
-			for _ = 1, pushed do
-				board:undoMove()
-			end
-			return pv
-		end
-
-		local legalRoot = board:legalMoves()
-		if #legalRoot == 0 then
+		if not bookList or #bookList == 0 then
 			return nil
 		end
-
-		local bestMove = legalRoot[1]
-		local bestScore = 0
-		local reachedDepth = 1
-
-		-- Only 1 legal move? Still evaluate quickly at depth 2 for eval bar, then return
-		local targetDepth = (#legalRoot == 1) and math.min(2, maxD) or maxD
-
-		for d = 1, targetDepth do
-			iterBestMove = 0
-			iterBestScore = -INF
-			local sc = negamax(d, -INF, INF, 0, true)
-			if aborted then
-				if iterBestMove ~= 0 then
-					bestMove = iterBestMove
-					bestScore = iterBestScore
-				end
-				break
-			end
-			if iterBestMove ~= 0 then
-				bestMove = iterBestMove
-			else
-				local slot = band(board.h1, TT_MASK) + 1
-				if ttH1[slot] == board.h1 and ttH2[slot] == board.h2 and ttMove[slot] ~= 0 then
-					bestMove = ttMove[slot]
-				end
-			end
-			bestScore = sc
-			reachedDepth = d
-			if abs(bestScore) > MATE - 200 then
-				break
-			end
-			if os.clock() >= deadline then
-				break
-			end
+		local pick = bookList[math.random(1, #bookList)]
+		local bm = board:moveFromUci(pick)
+		if not bm then
+			return nil
 		end
-
-		local pv = extractPv(6)
-		local bestUci = PureChess.moveToUci(bestMove)
-		if pv[1] ~= bestUci then
-			pv = { bestUci }
-		end
-
-		-- Convert score to White's perspective
-		local whiteScore = bestScore * board.side
-		local mateVal = nil
-		if abs(whiteScore) > MATE - 200 then
-			local pliesToMate = MATE - abs(whiteScore)
-			local movesToMate = math.max(1, math.ceil(pliesToMate / 2))
-			mateVal = (whiteScore > 0) and movesToMate or -movesToMate
-		end
-
 		return {
-			best = bestUci,
-			ponder = pv[2],
-			evalCp = whiteScore,
-			mate = mateVal,
-			depth = reachedDepth,
-			nodes = nodes,
-			ms = math.floor((os.clock() - t0) * 1000),
-			pv = pv,
-			san = board:moveToSan(bestMove),
-			source = "Luau",
+			best = pick,
+			ponder = nil,
+			evalCp = 25 * board.side,
+			mate = nil,
+			depth = 0,
+			nodes = 0,
+			ms = 1,
+			pv = { pick },
+			san = board:moveToSan(bm),
+			source = "Book",
 		}
 	end
 

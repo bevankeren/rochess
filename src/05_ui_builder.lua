@@ -207,8 +207,8 @@ local function syncConfigFromUI()
 	if Options.StockfishDepth and tonumber(Options.StockfishDepth.Value) then
 		CONFIG.StockfishDepth = math.clamp(math.floor(tonumber(Options.StockfishDepth.Value)), 8, 18)
 	end
-	if Options.LuauDepth and tonumber(Options.LuauDepth.Value) then
-		CONFIG.LuauMaxDepth = math.clamp(math.floor(tonumber(Options.LuauDepth.Value)), 3, 8)
+	if Options.LuauMaxPly and tonumber(Options.LuauMaxPly.Value) then
+		CONFIG.LuauMaxDepth = math.clamp(math.floor(tonumber(Options.LuauMaxPly.Value)), 3, 30)
 	end
 	if Options.VpsApiUrl and type(Options.VpsApiUrl.Value) == "string" then
 		CONFIG.VpsApiUrl = string.gsub(Options.VpsApiUrl.Value, "^%s*(.-)%s*$", "%1")
@@ -543,14 +543,15 @@ do
 		Default = true,
 		Tooltip = "Re-queues the hub through queue_on_teleport on cross-server matches",
 	})
-	MenuGroup:AddSlider("LuauDepth", {
+	-- A new id on purpose: configs saved under the old 3..8 slider would cap the new engine
+	MenuGroup:AddSlider("LuauMaxPly", {
 		Text = "Offline Luau Depth",
-		Default = 6,
+		Default = 24,
 		Min = 3,
-		Max = 8,
+		Max = 30,
 		Rounding = 0,
 		Suffix = " ply",
-		Tooltip = "Maximum depth for the offline fallback engine",
+		Tooltip = "Depth ceiling for the offline engine; thinking time normally stops it first",
 	})
 	MenuGroup:AddInput("VpsApiUrl", {
 		Text = "Stockfish VPS URL",
@@ -628,7 +629,7 @@ do
 			ThemeManager:SetLibrary(Library)
 			SaveManager:SetLibrary(Library)
 			SaveManager:IgnoreThemeSettings()
-			SaveManager:SetIgnoreIndexes({ "MenuKeybind", "VpsApiUrl" })
+			SaveManager:SetIgnoreIndexes({ "MenuKeybind", "VpsApiUrl", "AutoFarm", "AutoPlay", "AutoFindMatch" })
 			if type(SaveManager.SetLoadingOrder) == "function" then
 				SaveManager:SetLoadingOrder(true, { "Input", "Dropdown", "Slider", "ColorPicker", "KeyPicker", "Toggle" })
 			end
@@ -642,3 +643,20 @@ do
 end
 
 syncConfigFromUI()
+
+
+-- ---------------------------------------------------------------------------
+-- Session-only consent (beverlybuild section 5)
+-- End of file: after the UI exists, outside every pcall, so it always runs.
+-- These ids are also in SetIgnoreIndexes, so they are never persisted.
+-- ---------------------------------------------------------------------------
+do
+    local SESSION_ONLY = { "AutoFarm", "AutoPlay", "AutoFindMatch" }
+    for _, optId in ipairs(SESSION_ONLY) do
+        CONFIG["Session" .. optId] = false
+        local tg = Library and Library.Toggles and Library.Toggles[optId]
+        if tg and type(tg.SetValue) == "function" then
+            pcall(function() tg:SetValue(false) end)
+        end
+    end
+end

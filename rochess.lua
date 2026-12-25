@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-	BeverlyHub v2.4.0 — RoChess!
+	BeverlyHub v2.6.0 — RoChess!
 	Hybrid Chess Engine (Stockfish 19 VPS + Cloud + Independent Offline Luau Engine)
 	RoChess-Native Coach HUD, Broadcast Eval Bar, Spectator Turbo Guard & Auto Next Puzzle
 ]]
@@ -34,7 +34,7 @@ local LIB_REV = "326e5a3"
 local LIB_BASE = "https://raw.githubusercontent.com/bevankeren/BeverlyLIB/" .. LIB_REV .. "/"
 local LIB_REPO = "https://raw.githubusercontent.com/bevankeren/BeverlyLIB/refs/heads/main/"
 local REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/bevankeren/rochess/main/rochess.lua"
-local HUB_VERSION = "2.5.0"
+local HUB_VERSION = "2.6.0"
 
 -- ============================================================================
 -- 1. CONFIGURATION & RUNTIME ClientCtx
@@ -45,7 +45,7 @@ local CONFIG = {
 	PlayStyle = "GM", -- "Full" | "SuperGM" | "GM" | "Master"
 	AutoAdapt = true, -- Dynamic Auto-Adapt Strength against strong/engine opponents or worse evals
 	StockfishDepth = 15, -- 8..18 (VPS SF19 supports up to 18; stockfish.online clamps to 15)
-	LuauMaxDepth = 6, -- 3..8
+	LuauMaxDepth = 24, -- 3..30; a ceiling, the time budget normally stops the search first
 	LuauTimeBudget = 0.55, -- seconds
 	VpsApiUrl = "https://recipes-est-bowl-ones.trycloudflare.com",
 	VpsApiKey = "bh_sf19_rochess_7c9a4e2f",
@@ -88,6 +88,42 @@ if type(setthreadidentity) == "function" then
 	pcall(setthreadidentity, 8)
 end
 
+
+-- ---------------------------------------------------------------------------
+-- Version guard (beverlybuild section 5)
+-- The place identity is checked before the library loads or any hook installs.
+-- A mismatch warns loudly and can be permanently opted out of per device.
+-- ---------------------------------------------------------------------------
+do
+    -- Measured live on 2026-12-25. The game id covers every place the experience teleports to.
+    local EXPECTED_GAME = 10773907070
+    local VERIFIED_PLACE = 130878180532794
+    local VERIFIED_PLACE_VERSION = 676
+    local PROJECT_SLUG = "BeverlyHub/RoChess"
+    local PROJECT_NAME = "RoChess"
+
+    local function optedOut()
+        local g = (type(getgenv) == "function" and getgenv()) or _G
+        if g.DisableVersionCheck == true then return true end
+        local flagPath = "Fluffy/" .. PROJECT_SLUG .. "/disable_version_check.txt"
+        if type(isfile) == "function" then
+            local ok, present = pcall(isfile, flagPath)
+            if ok and present then return true end
+        end
+        return false
+    end
+
+    local mismatch = nil
+    if game.GameId ~= EXPECTED_GAME then
+        mismatch = ("running game %s, verified for %s"):format(tostring(game.GameId), tostring(EXPECTED_GAME))
+    elseif game.PlaceId == VERIFIED_PLACE and game.PlaceVersion ~= VERIFIED_PLACE_VERSION then
+        mismatch = ("place version %s, verified on %d"):format(tostring(game.PlaceVersion), VERIFIED_PLACE_VERSION)
+    end
+    if mismatch and not optedOut() then
+        warn(("[Fluffy %s] %s. Re-check the board hooks for this build, or create "
+            .. "Fluffy/%s/disable_version_check.txt to silence this."):format(PROJECT_NAME, mismatch, PROJECT_SLUG))
+    end
+end
 local ClientCtx = {
 	Alive = true,
 	EPOCH = EPOCH,
@@ -239,7 +275,6 @@ end
 local PureChess = {}
 do
 	local band = bit32.band
-	local bxor = bit32.bxor
 	local extract = bit32.extract
 	local abs = math.abs
 	local floor = math.floor
@@ -291,35 +326,10 @@ do
 	CASTLE_MASK[96] = 3 -- e8
 	CASTLE_MASK[99] = 11 -- h8
 
-	-- Zobrist Keys (deterministic)
-	local zRng = Random.new(20261125)
-	local Z_PC1 = table.create(13 * 120, 0)
-	local Z_PC2 = table.create(13 * 120, 0)
-	for p = -6, 6 do
-		for sq = 1, 120 do
-			local k = (p + 6) * 120 + sq
-			Z_PC1[k] = zRng:NextInteger(0, 2147483647)
-			Z_PC2[k] = zRng:NextInteger(0, 2147483647)
-		end
-	end
-	local Z_SIDE1 = zRng:NextInteger(0, 2147483647)
-	local Z_SIDE2 = zRng:NextInteger(0, 2147483647)
-	local Z_CASTLE1, Z_CASTLE2 = {}, {}
-	for c = 0, 15 do
-		Z_CASTLE1[c] = zRng:NextInteger(0, 2147483647)
-		Z_CASTLE2[c] = zRng:NextInteger(0, 2147483647)
-	end
-	local Z_EP1, Z_EP2 = {}, {}
-	for f = 0, 7 do
-		Z_EP1[f] = zRng:NextInteger(0, 2147483647)
-		Z_EP2[f] = zRng:NextInteger(0, 2147483647)
-	end
-
 	-- PeSTO Tapered Evaluation Tables (MG & EG, a8=1 .. h1=64)
 	local MG_VAL = { 82, 337, 365, 477, 1025, 0 }
 	local EG_VAL = { 94, 281, 297, 512, 936, 0 }
 	local PHASE_W = { 0, 1, 1, 2, 4, 0 }
-	local MVV_VAL = { 100, 320, 330, 500, 900, 20000 }
 
 	local MG_PST = {
 		{ -- Pawn
@@ -448,47 +458,14 @@ do
 			halfmove = 0,
 			fullmove = 1,
 			ply = 0,
-			h1 = 0,
-			h2 = 0,
 			uMove = {},
 			uCap = {},
 			uCastle = {},
 			uEp = {},
 			uHalf = {},
-			uH1 = {},
-			uH2 = {},
-			posH1 = {},
-			posH2 = {},
 		}, Board)
 		self:loadFen(fen or "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
 		return self
-	end
-
-	function Board:computeHash()
-		local h1, h2 = 0, 0
-		local b = self.board
-		for i = 1, 64 do
-			local sq = SQUARES[i]
-			local pc = b[sq]
-			if pc ~= 0 then
-				local k = (pc + 6) * 120 + sq
-				h1 = bxor(h1, Z_PC1[k])
-				h2 = bxor(h2, Z_PC2[k])
-			end
-		end
-		if self.side == -1 then
-			h1 = bxor(h1, Z_SIDE1)
-			h2 = bxor(h2, Z_SIDE2)
-		end
-		h1 = bxor(h1, Z_CASTLE1[self.castling])
-		h2 = bxor(h2, Z_CASTLE2[self.castling])
-		if self.ep ~= 0 then
-			local f = (self.ep - 2) % 10
-			h1 = bxor(h1, Z_EP1[f])
-			h2 = bxor(h2, Z_EP2[f])
-		end
-		self.h1 = h1
-		self.h2 = h2
 	end
 
 	function Board:loadFen(fen)
@@ -547,9 +524,6 @@ do
 		self.halfmove = tonumber(parts[5]) or 0
 		self.fullmove = tonumber(parts[6]) or 1
 		self.ply = 0
-		self:computeHash()
-		self.posH1[0] = self.h1
-		self.posH2[0] = self.h2
 	end
 
 	function Board:getFen()
@@ -819,79 +793,33 @@ do
 		self.uCastle[ply] = self.castling
 		self.uEp[ply] = self.ep
 		self.uHalf[ply] = self.halfmove
-		self.uH1[ply] = self.h1
-		self.uH2[ply] = self.h2
-
-		local h1, h2 = self.h1, self.h2
-		if self.ep ~= 0 then
-			local f = (self.ep - 2) % 10
-			h1 = bxor(h1, Z_EP1[f])
-			h2 = bxor(h2, Z_EP2[f])
-			self.ep = 0
-		end
-		h1 = bxor(h1, Z_CASTLE1[self.castling])
-		h2 = bxor(h2, Z_CASTLE2[self.castling])
+		self.ep = 0
 
 		local pc = b[fromSq]
-		local kFrom = (pc + 6) * 120 + fromSq
-		h1 = bxor(h1, Z_PC1[kFrom])
-		h2 = bxor(h2, Z_PC2[kFrom])
 		b[fromSq] = EMPTY
-
-		if cap ~= EMPTY then
-			local kCap = (cap + 6) * 120 + toSq
-			h1 = bxor(h1, Z_PC1[kCap])
-			h2 = bxor(h2, Z_PC2[kCap])
-		end
-
-		local placed = (promo ~= 0) and (promo * side) or pc
-		b[toSq] = placed
-		local kTo = (placed + 6) * 120 + toSq
-		h1 = bxor(h1, Z_PC1[kTo])
-		h2 = bxor(h2, Z_PC2[kTo])
+		b[toSq] = (promo ~= 0) and (promo * side) or pc
 
 		if abs(pc) == KING then
 			self.kingSq[side] = toSq
 		end
 
 		if flag == F_EP then
-			local capSq = toSq - side * 10
-			local epPc = b[capSq]
-			b[capSq] = EMPTY
-			local kEp = (epPc + 6) * 120 + capSq
-			h1 = bxor(h1, Z_PC1[kEp])
-			h2 = bxor(h2, Z_PC2[kEp])
+			b[toSq - side * 10] = EMPTY
 		elseif flag == F_DOUBLE then
 			self.ep = fromSq + side * 10
-			local f = (self.ep - 2) % 10
-			h1 = bxor(h1, Z_EP1[f])
-			h2 = bxor(h2, Z_EP2[f])
 		elseif flag == F_OO then
 			local rFrom = (side == 1) and 29 or 99
 			local rTo = (side == 1) and 27 or 97
-			local rk = b[rFrom]
+			b[rTo] = b[rFrom]
 			b[rFrom] = EMPTY
-			b[rTo] = rk
-			local k1 = (rk + 6) * 120 + rFrom
-			local k2 = (rk + 6) * 120 + rTo
-			h1 = bxor(h1, bxor(Z_PC1[k1], Z_PC1[k2]))
-			h2 = bxor(h2, bxor(Z_PC2[k1], Z_PC2[k2]))
 		elseif flag == F_OOO then
 			local rFrom = (side == 1) and 22 or 92
 			local rTo = (side == 1) and 25 or 95
-			local rk = b[rFrom]
+			b[rTo] = b[rFrom]
 			b[rFrom] = EMPTY
-			b[rTo] = rk
-			local k1 = (rk + 6) * 120 + rFrom
-			local k2 = (rk + 6) * 120 + rTo
-			h1 = bxor(h1, bxor(Z_PC1[k1], Z_PC1[k2]))
-			h2 = bxor(h2, bxor(Z_PC2[k1], Z_PC2[k2]))
 		end
 
 		self.castling = band(self.castling, band(CASTLE_MASK[fromSq], CASTLE_MASK[toSq]))
-		h1 = bxor(h1, Z_CASTLE1[self.castling])
-		h2 = bxor(h2, Z_CASTLE2[self.castling])
-
 		if abs(pc) == PAWN or cap ~= EMPTY or flag == F_EP then
 			self.halfmove = 0
 		else
@@ -900,12 +828,7 @@ do
 		if side == -1 then
 			self.fullmove += 1
 		end
-
 		self.side = -side
-		self.h1 = bxor(h1, Z_SIDE1)
-		self.h2 = bxor(h2, Z_SIDE2)
-		self.posH1[ply] = self.h1
-		self.posH2[ply] = self.h2
 	end
 
 	function Board:undoMove()
@@ -946,43 +869,9 @@ do
 		self.castling = self.uCastle[ply]
 		self.ep = self.uEp[ply]
 		self.halfmove = self.uHalf[ply]
-		self.h1 = self.uH1[ply]
-		self.h2 = self.uH2[ply]
 		if side == -1 then
 			self.fullmove -= 1
 		end
-	end
-
-	function Board:makeNull()
-		local ply = self.ply + 1
-		self.ply = ply
-		self.uMove[ply] = 0
-		self.uCap[ply] = 0
-		self.uCastle[ply] = self.castling
-		self.uEp[ply] = self.ep
-		self.uHalf[ply] = self.halfmove
-		self.uH1[ply] = self.h1
-		self.uH2[ply] = self.h2
-		if self.ep ~= 0 then
-			local f = (self.ep - 2) % 10
-			self.h1 = bxor(self.h1, Z_EP1[f])
-			self.h2 = bxor(self.h2, Z_EP2[f])
-			self.ep = 0
-		end
-		self.side = -self.side
-		self.h1 = bxor(self.h1, Z_SIDE1)
-		self.h2 = bxor(self.h2, Z_SIDE2)
-		self.posH1[ply] = self.h1
-		self.posH2[ply] = self.h2
-	end
-
-	function Board:undoNull()
-		local ply = self.ply
-		self.ply = ply - 1
-		self.side = -self.side
-		self.ep = self.uEp[ply]
-		self.h1 = self.uH1[ply]
-		self.h2 = self.uH2[ply]
 	end
 
 	function Board:legalMoves()
@@ -1014,32 +903,6 @@ do
 			end
 		end
 		return nil
-	end
-
-	function Board:applyUciFast(uci)
-		if type(uci) ~= "string" or #uci < 4 then return false end
-		local fromSq = PureChess.algToSq(string.sub(uci, 1, 2))
-		local toSq = PureChess.algToSq(string.sub(uci, 3, 4))
-		if not fromSq or not toSq then return false end
-		local pc = self.board[fromSq]
-		if pc == EMPTY or pc == OFF or (pc > 0) ~= (self.side > 0) then
-			return false
-		end
-		local pt = abs(pc)
-		local promoCh = string.lower(string.sub(uci, 5, 5))
-		local promo = (promoCh ~= "") and (CHAR_TO_PIECE[promoCh] or 0) or 0
-		local flag = F_NONE
-		if pt == KING and abs(toSq - fromSq) == 2 then
-			flag = (toSq > fromSq) and F_OO or F_OOO
-		elseif pt == PAWN then
-			if abs(toSq - fromSq) == 20 then
-				flag = F_DOUBLE
-			elseif toSq == self.ep and self.ep ~= 0 then
-				flag = F_EP
-			end
-		end
-		self:makeMove(encodeMove(fromSq, toSq, promo, flag))
-		return true
 	end
 
 	function Board:moveToSan(m)
@@ -1188,462 +1051,33 @@ do
 		return score * self.side
 	end
 
-	function Board:hasNonPawnMaterial()
-		local b = self.board
-		local side = self.side
-		for i = 1, 64 do
-			local pc = b[SQUARES[i]]
-			if pc ~= 0 and (pc > 0) == (side > 0) then
-				local pt = abs(pc)
-				if pt >= KNIGHT and pt <= QUEEN then
-					return true
-				end
-			end
-		end
-		return false
-	end
-
-	-- Fixed-size Transposition Table (32,768 slots)
-	local TT_SIZE = 32768
-	local TT_MASK = TT_SIZE - 1
-	local ttH1 = table.create(TT_SIZE, -1)
-	local ttH2 = table.create(TT_SIZE, 0)
-	local ttDepth = table.create(TT_SIZE, -1)
-	local ttScore = table.create(TT_SIZE, 0)
-	local ttFlag = table.create(TT_SIZE, 0) -- 1=EXACT, 2=LOWER, 3=UPPER
-	local ttMove = table.create(TT_SIZE, 0)
-
-	function PureChess.clearTT()
-		for i = 1, TT_SIZE do
-			ttH1[i] = -1
-		end
-	end
-
 	local function fen4(fen)
 		local p = string.split(fen, " ")
 		return (p[1] or "") .. " " .. (p[2] or "w") .. " " .. (p[3] or "-") .. " " .. (p[4] or "-")
 	end
 
-	function PureChess.search(fen, maxDepth, timeBudget, cancelFn, recentUcis)
-		local t0 = os.clock()
-		local board = PureChess.new(fen)
-
-		-- Opening book instant lookup
+	-- Instant opening-book move in the same result shape as a search, or nil
+	function PureChess.bookMove(board, fen)
 		local bookList = BOOK[fen4(fen)]
-		if bookList and #bookList > 0 then
-			local pick = bookList[math.random(1, #bookList)]
-			local bm = board:moveFromUci(pick)
-			if bm then
-				return {
-					best = pick,
-					ponder = nil,
-					evalCp = 25 * board.side,
-					mate = nil,
-					depth = 0,
-					nodes = 0,
-					ms = 1,
-					pv = { pick },
-					san = board:moveToSan(bm),
-					source = "Book",
-				}
-			end
-		end
-
-		-- Precompute reversible game-history hashes so won endgames avoid 3-fold draws
-		local histH1, histH2 = {}, {}
-		local histCount = 0
-		if type(recentUcis) == "table" then
-			if type(recentUcis.h1) == "table" and type(recentUcis.h2) == "table" then
-				for i = 1, #recentUcis.h1 do
-					histCount += 1
-					histH1[histCount] = recentUcis.h1[i]
-					histH2[histCount] = recentUcis.h2[i]
-				end
-			elseif #recentUcis > 0 and board.halfmove > 0 then
-				local hb = PureChess.new()
-				local okReplay = true
-				for i = 1, #recentUcis do
-					if not hb:applyUciFast(recentUcis[i]) then
-						okReplay = false
-						break
-					end
-				end
-				if okReplay and hb.h1 == board.h1 and hb.h2 == board.h2 then
-					local startP = math.max(0, hb.ply - hb.halfmove)
-					for p = startP, hb.ply - 1 do
-						histCount += 1
-						histH1[histCount] = hb.posH1[p]
-						histH2[histCount] = hb.posH2[p]
-					end
-				end
-			end
-		end
-
-		local deadline = t0 + (timeBudget or 0.55)
-		local maxD = math.clamp(maxDepth or 6, 1, 10)
-		local nodes = 0
-		local aborted = false
-		local lastYield = t0
-		local killers1 = table.create(64, 0)
-		local killers2 = table.create(64, 0)
-		local history = {}
-		local iterBestMove = 0
-		local iterBestScore = -INF
-
-		local function checkStop()
-			if cancelFn and cancelFn() then
-				aborted = true
-				return true
-			end
-			local now = os.clock()
-			if now >= deadline then
-				aborted = true
-				return true
-			end
-			if now - lastYield >= 0.012 then
-				lastYield = now
-				task.wait()
-				if cancelFn and cancelFn() then
-					aborted = true
-					return true
-				end
-				if os.clock() >= deadline then
-					aborted = true
-					return true
-				end
-			end
-			return false
-		end
-
-		local function scoreMove(m, ttM, ply)
-			if m == ttM then return 10000000 end
-			local toSq = extract(m, 7, 7)
-			local promo = extract(m, 14, 3)
-			local flag = extract(m, 17, 3)
-			local cap = board.board[toSq]
-			if cap ~= EMPTY or flag == F_EP then
-				local victim = (flag == F_EP) and PAWN or abs(cap)
-				local attacker = abs(board.board[band(m, 127)])
-				return 1000000 + MVV_VAL[victim] * 10 - attacker
-			end
-			if promo ~= 0 then
-				return 900000 + MVV_VAL[promo]
-			end
-			if m == killers1[ply] then return 800000 end
-			if m == killers2[ply] then return 750000 end
-			return history[band(m, 16383)] or 0
-		end
-
-		local function pickBest(moves, scores, startIdx, count)
-			local bestI = startIdx
-			local bestS = scores[startIdx]
-			for j = startIdx + 1, count do
-				if scores[j] > bestS then
-					bestS = scores[j]
-					bestI = j
-				end
-			end
-			if bestI ~= startIdx then
-				moves[startIdx], moves[bestI] = moves[bestI], moves[startIdx]
-				scores[startIdx], scores[bestI] = scores[bestI], scores[startIdx]
-			end
-			return moves[startIdx]
-		end
-
-		local function qsearch(alpha, beta, ply)
-			nodes += 1
-			if band(nodes, 511) == 0 and checkStop() then
-				return 0
-			end
-			if ply >= 60 then
-				return board:evaluate()
-			end
-			local inChk = board:inCheck()
-			if not inChk then
-				local standPat = board:evaluate()
-				if standPat >= beta then
-					return beta
-				end
-				if standPat > alpha then
-					alpha = standPat
-				end
-			end
-
-			local moves = {}
-			local cnt = board:genPseudo(moves, not inChk)
-			if cnt == 0 then
-				return inChk and (-MATE + ply) or alpha
-			end
-			local scores = table.create(cnt, 0)
-			for i = 1, cnt do
-				scores[i] = scoreMove(moves[i], 0, ply)
-			end
-
-			local side = board.side
-			local legalCount = 0
-			for i = 1, cnt do
-				local m = pickBest(moves, scores, i, cnt)
-				board:makeMove(m)
-				if not board:isAttacked(board.kingSq[side], -side) then
-					legalCount += 1
-					local sc = -qsearch(-beta, -alpha, ply + 1)
-					board:undoMove()
-					if aborted then return 0 end
-					if sc >= beta then return beta end
-					if sc > alpha then alpha = sc end
-				else
-					board:undoMove()
-				end
-			end
-			if inChk and legalCount == 0 then
-				return -MATE + ply
-			end
-			return alpha
-		end
-
-		local function isRepetition()
-			local curPly = board.ply
-			local limit = math.max(0, curPly - board.halfmove)
-			local ch1, ch2 = board.h1, board.h2
-			for p = curPly - 2, limit, -2 do
-				if board.posH1[p] == ch1 and board.posH2[p] == ch2 then
-					return true
-				end
-			end
-			if histCount > 0 then
-				for i = 1, histCount do
-					if histH1[i] == ch1 and histH2[i] == ch2 then
-						return true
-					end
-				end
-			end
-			return false
-		end
-
-		local function negamax(depth, alpha, beta, ply, allowNull)
-			nodes += 1
-			if band(nodes, 511) == 0 and checkStop() then
-				return 0
-			end
-			if ply >= 60 then
-				return board:evaluate()
-			end
-			if ply > 0 and (board.halfmove >= 100 or isRepetition()) then
-				return 0
-			end
-
-			local inChk = board:inCheck()
-			if inChk then
-				depth += 1
-			end
-			if depth <= 0 then
-				return qsearch(alpha, beta, ply)
-			end
-
-			local origAlpha = alpha
-			local slot = band(board.h1, TT_MASK) + 1
-			local ttM = 0
-			if ttH1[slot] == board.h1 and ttH2[slot] == board.h2 then
-				ttM = ttMove[slot]
-				if ply > 0 and ttDepth[slot] >= depth then
-					local sc = ttScore[slot]
-					if sc > MATE - 200 then sc -= ply
-					elseif sc < -MATE + 200 then sc += ply end
-					local fl = ttFlag[slot]
-					if fl == 1 then return sc
-					elseif fl == 2 and sc > alpha then alpha = sc
-					elseif fl == 3 and sc < beta then beta = sc end
-					if alpha >= beta then return sc end
-				end
-			end
-
-			-- Null-Move Pruning
-			if allowNull and not inChk and depth >= 3 and ply > 0 and board:hasNonPawnMaterial() then
-				board:makeNull()
-				local nullScore = -negamax(depth - 3, -beta, -beta + 1, ply + 1, false)
-				board:undoNull()
-				if aborted then return 0 end
-				if nullScore >= beta then
-					return beta
-				end
-			end
-
-			local moves = {}
-			local cnt = board:genPseudo(moves, false)
-			local scores = table.create(cnt, 0)
-			for i = 1, cnt do
-				scores[i] = scoreMove(moves[i], ttM, ply)
-			end
-
-			local side = board.side
-			local bestMove = 0
-			local bestScore = -INF
-			local legalCount = 0
-
-			for i = 1, cnt do
-				local m = pickBest(moves, scores, i, cnt)
-				local toSq = extract(m, 7, 7)
-				local isQuiet = (board.board[toSq] == EMPTY) and (extract(m, 14, 3) == 0) and (extract(m, 17, 3) ~= F_EP)
-
-				board:makeMove(m)
-				if not board:isAttacked(board.kingSq[side], -side) then
-					legalCount += 1
-					local sc
-					if legalCount == 1 then
-						sc = -negamax(depth - 1, -beta, -alpha, ply + 1, true)
-					else
-						-- Late Move Reduction + PVS
-						local reduction = (depth >= 3 and legalCount >= 4 and isQuiet and not inChk and not board:inCheck()) and 1 or 0
-						sc = -negamax(depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, true)
-						if sc > alpha and reduction > 0 and not aborted then
-							sc = -negamax(depth - 1, -alpha - 1, -alpha, ply + 1, true)
-						end
-						if sc > alpha and sc < beta and not aborted then
-							sc = -negamax(depth - 1, -beta, -alpha, ply + 1, true)
-						end
-					end
-					board:undoMove()
-					if aborted then return 0 end
-
-					if sc > bestScore then
-						bestScore = sc
-						bestMove = m
-						if ply == 0 then
-							iterBestMove = m
-							iterBestScore = sc
-						end
-					end
-					if sc > alpha then
-						alpha = sc
-						if alpha >= beta then
-							if isQuiet then
-								killers2[ply] = killers1[ply]
-								killers1[ply] = m
-								local hk = band(m, 16383)
-								history[hk] = math.min((history[hk] or 0) + depth * depth, 500000)
-							end
-							break
-						end
-					end
-				else
-					board:undoMove()
-				end
-			end
-
-			if legalCount == 0 then
-				return inChk and (-MATE + ply) or 0
-			end
-
-			if not aborted then
-				local storeScore = bestScore
-				if storeScore > MATE - 200 then storeScore += ply
-				elseif storeScore < -MATE + 200 then storeScore -= ply end
-				local fl = (bestScore <= origAlpha) and 3 or ((bestScore >= beta) and 2 or 1)
-				ttH1[slot] = board.h1
-				ttH2[slot] = board.h2
-				ttDepth[slot] = depth
-				ttScore[slot] = storeScore
-				ttFlag[slot] = fl
-				ttMove[slot] = bestMove
-			end
-
-			return bestScore
-		end
-
-		local function extractPv(maxLen)
-			local pv = {}
-			local seen = {}
-			local pushed = 0
-			for _ = 1, maxLen do
-				local slot = band(board.h1, TT_MASK) + 1
-				if ttH1[slot] ~= board.h1 or ttH2[slot] ~= board.h2 then break end
-				local m = ttMove[slot]
-				if m == 0 then break end
-				local sig = tostring(board.h1) .. ":" .. tostring(board.h2)
-				if seen[sig] then break end
-				seen[sig] = true
-				local valid = false
-				for _, lm in ipairs(board:legalMoves()) do
-					if lm == m then valid = true; break end
-				end
-				if not valid then break end
-				pv[#pv + 1] = PureChess.moveToUci(m)
-				board:makeMove(m)
-				pushed += 1
-			end
-			for _ = 1, pushed do
-				board:undoMove()
-			end
-			return pv
-		end
-
-		local legalRoot = board:legalMoves()
-		if #legalRoot == 0 then
+		if not bookList or #bookList == 0 then
 			return nil
 		end
-
-		local bestMove = legalRoot[1]
-		local bestScore = 0
-		local reachedDepth = 1
-
-		-- Only 1 legal move? Still evaluate quickly at depth 2 for eval bar, then return
-		local targetDepth = (#legalRoot == 1) and math.min(2, maxD) or maxD
-
-		for d = 1, targetDepth do
-			iterBestMove = 0
-			iterBestScore = -INF
-			local sc = negamax(d, -INF, INF, 0, true)
-			if aborted then
-				if iterBestMove ~= 0 then
-					bestMove = iterBestMove
-					bestScore = iterBestScore
-				end
-				break
-			end
-			if iterBestMove ~= 0 then
-				bestMove = iterBestMove
-			else
-				local slot = band(board.h1, TT_MASK) + 1
-				if ttH1[slot] == board.h1 and ttH2[slot] == board.h2 and ttMove[slot] ~= 0 then
-					bestMove = ttMove[slot]
-				end
-			end
-			bestScore = sc
-			reachedDepth = d
-			if abs(bestScore) > MATE - 200 then
-				break
-			end
-			if os.clock() >= deadline then
-				break
-			end
+		local pick = bookList[math.random(1, #bookList)]
+		local bm = board:moveFromUci(pick)
+		if not bm then
+			return nil
 		end
-
-		local pv = extractPv(6)
-		local bestUci = PureChess.moveToUci(bestMove)
-		if pv[1] ~= bestUci then
-			pv = { bestUci }
-		end
-
-		-- Convert score to White's perspective
-		local whiteScore = bestScore * board.side
-		local mateVal = nil
-		if abs(whiteScore) > MATE - 200 then
-			local pliesToMate = MATE - abs(whiteScore)
-			local movesToMate = math.max(1, math.ceil(pliesToMate / 2))
-			mateVal = (whiteScore > 0) and movesToMate or -movesToMate
-		end
-
 		return {
-			best = bestUci,
-			ponder = pv[2],
-			evalCp = whiteScore,
-			mate = mateVal,
-			depth = reachedDepth,
-			nodes = nodes,
-			ms = math.floor((os.clock() - t0) * 1000),
-			pv = pv,
-			san = board:moveToSan(bestMove),
-			source = "Luau",
+			best = pick,
+			ponder = nil,
+			evalCp = 25 * board.side,
+			mate = nil,
+			depth = 0,
+			nodes = 0,
+			ms = 1,
+			pv = { pick },
+			san = board:moveToSan(bm),
+			source = "Book",
 		}
 	end
 
@@ -1892,6 +1326,1954 @@ do
 			blunderDropCp = picked.drop,
 			engineLabel = string.format("Farm · Blunder (-%dcp)", picked.drop),
 			engineKind = "farm",
+		}
+	end
+end
+
+-- ============================================================================
+
+-- 2a. EVALUATION NETWORK WEIGHTS (768 inputs -> 36 x 2 perspectives -> 1)
+-- Trained offline on self-play positions of this engine. Two base-64 digits per weight
+-- (value + 2048): 768 x 36 input weights, 36 biases, 72 output weights.
+-- ============================================================================
+do
+	local create = vector.create
+	local DIGITS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	local value = {}
+	for i = 1, #DIGITS do
+		value[string.byte(DIGITS, i)] = i - 1
+	end
+	local packed = string.gsub([[
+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
+gGgKfnf7fugXgWgNgQgFfvfzgXf8gRgbggfpgWgLgUgOgTgPfsfmgYf4fyfvgaflfqfrgJfogPgOfmfYfhgHgQgLgRgQfsf2gXgDgQgJgPfmgVgRgWgbgXgXf6f5ggf0fwffgYfrf+f5gFfh
+gegef3fxfbgYgIgmgQfwf7fjgfftgSgTgZgQgcgRgUgGgOgRfwfwgbfxfnfogYfsfuf1gEfagbgCfvf3fjgigPgVgZfif9f9gmfvgWgSgGf5gIgTgOgYgkgTgEf7gdftf9fggPfiflfof+fV
+gngOfqfefkg3gEgqgWf2f5fXgxfogLgvgCfJgYgzgGgqgNggfSfigbfVfLfPgafefhfSgUfigjgmfhfxfZgggPgzgyfsfvfjgffcf+g3gYfkgeg4gTgTgNgNfffzgofIfnfkgdgAfMfYgefB
+grgdfkfwfHgmgLgigcgogBftgafdgVgfgvffgtgZgPgpgVgefOfmgifNfIfUgpfefaffgbfMgzgbfYfNfYgigEgUgigAfnfMgfflf6ghgYfegigqgCgqgQgbfDfegWfNfZfhgjfefZfVgSe+
+gfgifOfUfAgff/gjglfsfufYgafRgXgpgkfegQgngPgngDgffgfVgefnfLfigyfZfdfbgMe3glgqfifdfTgVgjgwgYgDfcfngafngOgpgifSgogXglgjgngifvfUgjfgfafpgjfPfMfagTfA
+gqgUfbfpfRgpf9g8gif7gafegafif1gugwfPgqgugogbgSgKflfugSfSfVflgjfhfrfvgXfJgVgffafzfWgwgEgdgkgGf4figVfngkgogZfogkgjgogagZgFfcfXgqfOfmfZgsfQf1fYf5fP
+gMggfPfrfRghf7gigugFfpfjgefYf7g4gefjgTgMgHgrgZgZfQfrgkfWfEfigjfjfVfigufPgegqfdfdfnghgfg7gKgCf4fhgffjgNgfgee8gigtggghgYgefLfngTewfMfbgpfSfgfKgifU
+gmggfhfdfPgrgRgvgbgGfpfugqfmgageghfYgkgkgBgjgPgOfIfkghfQfWfZgwfjfXfcgae+gfghfhfhfcg4gEgogif+f4fUguffgdglgjfVgcgdgbgigRgifgfhgifUfRfkgofhfRfUgcfA
+gngpfnfWfOgsgOgogjgHflfogcfggMgeglfVgXgcgcgfgegffnfOgYfjfefggufmfYfggHe4gngwfWfVe8g4gRgngmgAfjfigkfagTgfgofYgUgvf/gbgTgZfZfSgZfWfaffgtfffTfegZeu
+gogsf5frfhg2gLguglgzfwfQghf2gkgWgpflgkgogTgwhCgQf4fqgjfUfVfZghfhfifxgQe9gcgZfofofVgegigegRgefqfPgrfTgKhEg1figjgVgPgWgigPfkffgkfhfofnhBfKfXfvgIfg
+gbgifZfofugbgKgmgSgafkfVgnfYgZhEghfTgSgigQgegogqfpfagjfXfBfig4fkfRfJg3evgfgbfSfXfdgrgFgggrgVfkfngcfRgdgzgpfPgggPgJg8gTgafSfZgTfefUfTglfefLfdgre2
+gZgafhfYfegzgAgrgngOfVfogofrgKgegqfQgcgZgfgfgOgnfkfjgrfhfffXgkfUfhfbghfTghgpfSfffSgggbgcgZgEfufng/fcgqgsggfcgRgVgdgogigTfZfngifgfofgggfcfZfegJe8
+gggffWfifXgugWgcgkgSfofVgxfcgfgwgRfHgfgdgLgngigqfdfmgmfXfafpggfZfffRgUfEgYghfCfke+gggZgSgUfqfbfVg2fZgQgcgtfQgegtghgigfgafcfSgpfafifggpfafOfsgVe8
+gvglfcfqfFgPgrg3gsgCfqfPg5fQgSghglfJgTgigUgrgSgofifmgifdfofZgsfifWfagOfAg1gqfVfOfEgfgdgRgkgFfhfZgqfegQgngefcghgdgtghgqgNfzfbghfpfkfXguflfefbf+ey
+gvgnfcfffVgjgEggghf4fufng1fWgVg1gyfggdgUgRgSgggvfZfYgbfWfXfWgofefLfPgRe+gpgsfFfoffg0gPgnghgCfQfugsflgogegqfhgQgugKgYgJgee+ftgffOfjfYgnfofhfUgoe+
+gTgafTfkfcgjgHgogkgHflfdgbfagsgugpe5grgZgWgvgcgpfkfegTfhflfggufYfgfNgme3gfg1fofefigjgLgmgmgXfTfjgpflgjglgxfOgjglgSgbgegnfNfqggfifLfggefsflfRgJfA
+gngjfhfxfOgpgcgigjgZfPfrguffgRgegkfPgTgegagighgafefUgmfhfTfXghfafWfXgXfBgvghfffjfagxgwgggrgMfyflgrfigjggg0fYgcghgQghgegjfqfegnftfXfYgnfpfaftgde4
+gegafufvfcgogjgeg0gCfkfTgefhf7gdgtfWgWgggygogogpfdfugefdfXfVgwfUfhfLgUefgTgkfifTfLgqgQgpgigBfofLgufxgKgqggfbgPgsgrgrg4gRfUfzgkfZfXfsgqfkfffUgLfA
+gSgdflfdfZgvgEgwgtgOfhfogjfZgZgkgcfTgZgngNg1gXghfnfYgsfHfQfogmfjfQfngre1gZgafhfcfdgWfvgKg3gYfnfrgzfZghgbgwfagSgkgbgLgZg0fcfUgOfhfnfWgqfafgfDgWfE
+ghgsfnfgflgagGgygmgEfhffglfSglgwgbfagYgagQgcgcgsfVfbgYfOfGfVgxfZfUfbgPe8gkgbfHfifegugjg3glgifgfXgaffglgagre+gqgXgZgXgWgbfDfvgKfmfWfkgjfpfYfWgce7
+gXgsfbfhfagZgjgXgfgTfIfXggfogYgbglfjgnglgIglgggofYfYgYfLfqfTgqfVfpfMgffFgAgefefSe5gxgogwgVgSfVfSgjfhgLgjgYe6gggtgWgkgkgRf+fhggfMfqflghfofXfhf5e1
+gOgOflfXfPgegkgFgigTfjfTg2fogNgugVfQgtgkgbghgigWfSfwglfRfbfrgpfVfXfbgKe/gkgQfcfZfhgmgkgggfgHfpfggafigXgegie4gbgygSgrgigXfXfogYfIfkfVgnfZfWfYgOez
+gtgXflfSfugqgOgbgrf4f5fzgYfZgQgvgYfWgigigggQf2ggfmfegjfMfbfWg1f0f5fjgZfFgZgsfrfafegsgbgqgogXfXfQgifngigkgsfXf8geghgPgFgrfefggofgfPfcgofnfVfggUfD
+gggefbfzfmglgDgkgWgefkfhgrflgSgYgjf0geggglgngKgzfgfjgTfUfAfFgufefhfngNfZgegrfZfIfQgcgYgpggf6fRfUglfigfgrgpfMgigbgZgagcgefQfxgbfTfffigwfMfofggEe6
+gXgdfNfee+gkgPgegqgVfZfpggfsgpgkgifKgtgtgWgcgmgyfcfoghfVfkfbgtfWfnfOgRfFgTgjfgfqe4gugPg0gvgNfQfagofngfgigrfMgdgigegmgdgIfHfegifZfjfhgyfffme5gOfN
+gBglfEfOfPgmgPglgafqfLfmgpfrgGg0gtfKgggngmgdgsgTflfdgPfKfofigufYfbe4gNfAgRgmfSfle7gtgZgRgqgUf7fdgsfegFgmgwfhgPgqgNgjgzgPfMfZgtfPftfkgqfFfqfFf2fa
+gpgifgfifkgtgLgpgigJfNfngff4gvgdgffxgYgjgZggfxgvfYflghfRfTfNgrfFfJfNgie/gYgZfPfrfvghgTgbg5gGfbfggffYgigugafWgIgsgYgLf2g3fTfagafTfdfjggfRfqflgVe1
+gmgpftfXfQgigog2gogOfvfegwfogeg2gofYgHgngIgagBggfafLgSfWfrfOgjfgfefogQexgagtfCfUfagggQg9glgNfYf5gtfrgngfgdfngcgogegVghggfjfhgUfifNfYgbfxfdfPgbfS
+gYgdfofQfUgrgZg3gcgjfjffgifjghgqgYe/gugbgXgYgqgnfffrgLfVfkfTgkfhfKfOgefCgRgZfRfMeugagqgng8gKfQfLgrfXgQgZgcfFglgegdglgVgMfCfkgPe7fyffglfxfCe+gbe4
+gmghe+fre2gQgzg2gaghe1fUhCftf3gjgwfMgbgpgOgugdgMfHfwgRfrfzfNgtfNfefGgUemgRgmfkfne9gxgigVg+gLfTfegNfbgJgggvfVgdgzgdgmgSgWfHfogcfgfhfpglfmfgfMgGfX
+ghgefSfYfSgmfyg9gagcfufag4frgRgXgsfggggrgogSgUgnfge+gifHfifngWfNfIfvgMe0gmghfRfIfdgdgOg2gbf4fiftghfugTgYg0fbgagrgfgsgjgnfDfPgpfffnfhgnfee1fbgPfF
+ghgWfzfZfJgdgQgqgdgUf4fdgZfdgNgjg3fQgwgYgSgigYgjfSfYgfezfVfSglfXfffSf5eygWgdfTfhfdghgSgpgpgRfofmgPfbgWgegif0gIgjgfgrgZgkfUfOgbfWfIfSgkfyfxfpgEei
+ghgrfWfGfOgkgdgvgigIf5fvgofygogqgle6gjgZgQgbgVgne8fugefJftfbgtfsfjfagdesgfgafZfMeygXgVgggbgUfHfpgXfegTgngofegXgYgkgWgWggfAftgle5flfSg1fXfgfVgPfD
+gegdfcfhfWgagbg7gqgLfsfFgXftgVgYgmfcghgZgcgigfgke3fqgle+fzfNgdfVf5fNgre7gCgtfsfneqgvgrhGgif2fLfkgNfbgRgggpeugsgbgggZgjgLfef0geexfffUgofYfUfPgGex
+f7fkgGgfgQgMgagXgZf9gSgkfxgKgCgGgZf8gFgYgLgAf2f/f9gVfpf0gMgAgfgKf/gFf6gKgQgHgKgLgEgAgVf7gagIgNgRgGgHgOgTgcgBgMgNgJgLfmgBgGgFgBgBgUf+gMgJgQf3f6gd
+gEgIgPgWf4gXgNgHgMgLgKgTgIgSgIgGgQgCgHgOgUgTf/gCgEgLgTgJgSgKgQgRgSgIf5gRf/gNf+gQgJgGf2gBgIf7gLgLgBgGgFgNf3gAf+gJgBgLgKgLgGgDgDf+gMf8gGgAgWf5gEgO
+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
+fkfpgigYgPf7gdfffXf4gigufVgwfPfOfVgQfcfUfNfffWfGgqgUfigXgogofWgwgngafufqfZfvgrgngHfhgqfUfWgAgvgyfagaetfffUgcfBfPfFfafre3gwgQfMglg4glfXg3gqgOfpgY
+fYfYgugjgQfQgDfdftgGgngsfkg2fNfMfogXfXfRezfEfofTgvgefQgngygefjgdgrgVf0gefYfogygdgrfcgJfbfSgOgpgcfAgZfNf0fggqfCfMfFfefjfCgngYfGgegsgofigmgtgifUgX
+fZfSgqgkgVfcggfdfOfqgwgtf2gMfDfZfXgjfOfTfSfafdfdgegmffgOgtgVfrgdgtgnfag0fOfYgqgjg1fmgpfKflf6gsgifYgufafhf3gufufRfafnfRfNgcgrfsgOgYgifggggog3fpgR
+fPfwgngZg1fjgSfVf6fvgigXfZgWfSfefugXflfYfYftfUfDgagsfRgcgngRfTglgeg9fogTfIfIg1ghgnfVgbfIfZgVgggsfmgdfUfNflgpfPfmfYfjfQfUgngkf8gdgfgdfYgdgxg7fzf9
+e5fZglgcghfjgMfLfUgMgcg2figdfNfme4gTfjfDe9fMf2fFghgNfRgkg6ggflg3g3gZfmgMfJfgghgagFfRgefgfVf1gYgkfJggfLfjfKgofdfZfKfOflfLgugXfpgvgyghfggugkgxfugU
+fgfkgrgjgAfVgAfAfFgHgvgnfLgefSfdfugqfGfPfAfjfSe6g3gzfmghgwgsflgjgrghfdgRfafkgrgogQfigIfWf1fvgfgufbgZfIfSfggyfLfcfVfZfZflgkgjfPgfgcgcfTgmgygcfegl
+fQfjgugdgUfTgZfYfUgZgngnfQgjfQfKfjgafcfSfIflfQfqgqgXfXgRgmgSfigxgrgse9gNfMfjgmgVgzfxgWfGfYfvgngZfWgqfvfofyghfnfYfefPfafmgygxfkgqgrgbfSgrglgufSgY
+fYfYg2gcgofcgOe+flfkgygfftgQfbfYfpg0fsfefQfmfRfWg1gbfLgZgegefWgqgUgufqgMfafWgrgegmfbgefef4gUgrgnfdgnfcfafggtfdfKfdfofQfhgbgvffgygQgjfpgdgtgyfQgG
+fQfngWgpf+fSgPfefWgDgmgefyglfCfwfbgvfUfffYfifafagogRfIgfgwgnftgogrgdfmgFfJfYgTgkgZfZgSfcfjgGg5gifVgffMfrfggifafTe7fXfJe2g6ghfYgzgwgjfYgngpgSfigP
+fXfkgYgxgXfPfufXfugRgpgpfXgme2fkfoglfnfQfCfkfRfdgngKfOgggugVflgmgoggfigBfffQgygggefagSfOf7gMgqg2ftghfXfbfsgye2fYfBfhfWfdg4gefUgagqgTfWghgegrfhgT
+fpfrgugfgRfZgNfdfdf+gtgjfPgdfafZfNgqfLfTe6fkfNfPgwgUfcgfglgofkgngdgqfXgZfUfYgkgpgtfZgJfXfXfzgqgefSgpfTfYfkgufXfifQfle7fMgggkfigagygOfggnggggfUgO
+fUfRgfgdgxfPgFfdf0gLgzgufdgpfYfpfZgjfefSfYfgfCfZgmgpfUgmgfgPfmg1glgffYgvfJfSg7gsgsfhgIfRfogDgkgYffgefafmftgrfrfYfAfcfTfKgRgZfmgbgagZfUgsgLg2flgB
+fdfrgmgngrfpgTfnfegDgugifpgqfhfofRgkfafRfjfdfofOgdgffJgsgjgkfigngogPfzf9fXfHgbgfgVfaghfkfjgMhAgyfrgRfVfpfWgtfTfYfIfjfUfMgrgdfrg0g7gbfbgpgngPfigH
+fWfmgegXgjfYgkfLfngAgsgqfRgYfSfqfbghfkfVfEfcfEfOhAgkfYghghgefoglgqgkfvgPfafogjgsgpfdgTfkfcgCgogvfTg4fHfqfagXfjfZfTfafWfPglgifdg1gkgZftghg0gffcgY
+fsfkgigmgmfOgLfbfmf7gyggfbgcfafgfggrfKfdfFfgfRfSg3gofkgfgpgcfdgngkgqfrgefXfbgngfg4f/gAfffof6g2gxfUghfZfpfhgmfZfXfSfUfYfXgigbfcgogdgZfXgPg7gjfYgZ
+fffngtgsglfrgVfcfUgHg4gLfXg0fafRfWgrfZfOfhfNfKfogXgYfhgfg0gUf5gygegpfpgdfffcgvgWgkfogUfTfif2ghgpfcgifmfffugYfbfVfYfqfRfbgggnfSg5gggsfPgkgigyf6gd
+fcfdgeglgmf5gff2fvgAgWg9f8gofDfcfSgkfcfYfVf+fqfPgrgSfXgrg8gZfXgpgpghftf3fifZgxgggjfjgTfmfrgBg6gsftgdfEfQflgnfjfWfVfhfvfSgegOflgigwgWfsgsgugpfmf9
+fbfygwgigrfdgSfbfVf6gygeffgrfRfefSgbfnfcfNfdfafEgvgrfvgugyglfigngmgrfhgSfdffgwgdguf4gRfafYgDgsgmfegVfUfcfTgvfnfMfNfYfcfPgoggfVgwgtgWfng5grgsfqgW
+fWfmgTgTgrfpgKfifRgHgng1figZfcfZfigjfcfbfJfdfYfRgugjfcglgkgqfdgngigifogWfhftgpgqglfif8fffigIgpggfZgpfPfkfogcfTfefZfofHfbgXgTfegWgygbfbgxgygSfogY
+fcfqgtgYgWfXfsfWfjf4g8grfqgmfofdfngWfpfVfpfefLflgvgxfTgdgggbfagQgigtfugRfPftgrghgifVfzflfsgGgqgwfYgTfgfVfvgofofWfUfZfNfkgZgtfWgggygrfigkgfghfygP
+fJffgPgXgzfSgJfbfqf8gxgLfpgqflflfbglfxfdfifOfhfMgsg6fUgtgfgjfYglgrgefWf9foflg0gTg6fggrfsfwfOg2glfogjfZfUfVgkfffffafufWfjgdgYfZgngrgTfwgygsghfugb
+fYfig+gUgofVgifYfifugegdfwgdfIfpfYgnfjfKfSfffkfPgnghfkgygigmfZgjgnglftgMfVfngrgegkfYgRfifUf5gfghfegcfefrfjgjfpfXfjfofNfbgpgcfqgvgsgkfWgpgugpfff8
+fVffgggZgvfYgCfcfcf2gngsfZgofXflfegZfjfcfRfufefdgwggffg1gpgxffgwgogsfpgNfmfhgwgqgNfdgBfVfof/gfgsfxgjfRfkfkgNfjfYfZfafafmgbgYfQgjgighfUgjgeghftgN
+fpfogjgmgNfMf2fefUgHgOgpf0gnfPfUfnggfWfVflfVfafcgkgofZg1glgYfigWhFgXf1gGfdfYgogogWfRf2fHfof5gighfig0fnfPf0gpfofmfjfSf3fQgigofcgpgygjfXgUgjgDfigJ
+fHf6gygxglf7g1fOfWgCgcglflgtfrfdfogvf6fPfIfdfjfigrg+fZgxgtgUfigbgogcfSgLfbfygjglgxgOgsfjf/f4gdg/f6gyfNflfQghfJfdfkfWfgfrggg5fkhIgtgwfgg3gsgtfqgJ
+fifugtgggiflgZfzfWf6gXg4f2gXfffsfYgyfhfdfQfwfTfagxgofkg/gqgSfngugwgXfygSfWffgrgkgufZgWfffjf/gpgTftgjfPfXffgcfufPfRfmfsfOg0glfYgZgUgUfhgogrgtfagP
+fffngnghfxfUgGfafffsgggtflglfjfWfcgcfYfhfXfsfQfdglgnfugogcghfRgpgrgsfxf5fkfbgdgogjfXf5fdfxgRgtgnfigjf4fZfngSfbfce0fSfrfdgfg0figqgaglffgqglgbfLgL
+fQffg6gdgXe+gVfOflgkgXgpfxgvfkfffsf/fJf1fafMfufVhFgyfeg/gagnfbgygeghfRgMfSfYgygqgtfcfse5fcfeghglf6gifvfXflgkfMfaflfXfdfrgggpfCgxgJgXfQgkgcgafygc
+gDfvfjfagPgPgMf+f7f9gOf3gGgAgPf5f/gQfggPfqgLf8gBf3f4gCgJgWf3fkf4f3gJgFgdgIf5fwfigHgPfcfYf1fEgggEf/fpgRgNfvgCfwf4f4fygcgOgQfdgKgBgHgDf1f+f9gRgVg7
+gCf8gEfmgWgKgHf3gDfRgyf7gDfwgegPgCgXgEgKgKgVgTgDgHf8gQgRgQgNgDgUgMgUgRgjgUgMf/gBgJgBf1fugYfYgwgMgXf+gVgMgLgWgEgRgFgBgHgJf+f9gTgIgSgIftgNf6gXf8gr
+gMgEgHf5gLgRfhgJgXfngogBf/gAgOgJf/gUf/gIf8gAgTgQgEgNgTgAgMgPgCgLgBgJgRgygZgCgHf3gXgAfff0gFgDgqfwgEf1gWgBgBgWgAf2fzgTgagRgIf/gYgKgKfrf4f9f4gQgOgy
+gQf7f7frf+f6fqf7gOfzgggMfvf2gcgDgVgdf6gPgKgPgTgVgOgEf6gGgRftfxfrfmgmfzgjf6f2f1flf5gAfgfrf8gMgegEgKfqgJf2f5gKfqgLgEgDgVf7f4fmgDfrgAfqftfkfygZf+ga
+gGgJfwf5gQgefxf4gWfYgdf/gXfvgQgFf6f5f4f7f0f2gggQgQf1gJgRf3gKf0f+f/gbgogtgWgXgDf6ghgLfPgAgHffgdgZgcf/gJgef9gYfygSf+f9gbgagPf9gRgPgPgJftgSgJgjgfgr
+gdgFf1f9gNgMfofrgRfPgVgEgkgCgZgZgGgXgCf9gSfugigdgQfngLgUghgcfwgCfxgPgegggMgFgRgUgKgif/gIgVfQgYgPgLgGgif9gIgTgTgDgTgMgggqgYgAf5gKgagVf8gEgJgMgGgn
+gIgLgXgMgHgWgBgIgLf7gegdgXgEgdgZfzgcfuf9gRgVgkgnf+gJgHgFgZgKfkgLgJgggZgjgHgUgZgSgJgMgbf3f/ffgZgAgTfugugIgTgWffgJgggUgTgafxgOgSf8gJgCfxgMgFgdgXgd
+gIgYgOgHf+gVgVgGgAfrgkgOgZf6gjgKgDgpfygXgZgWgggUgZgKgKgZgYf1gGf2gLglgJgmgRgEgGfwgOgTgFgHgCgZgfgNgQgBgagDgggUfsgPgPgMgkgXgOgAgQgNgff4gKf9f7glf2gu
+gAgbfzgGgPgSfXf6gHf7gbgTgLf+gbgZgFgPgNgBgJf9gZgggSgDgSgYgZgNf9fwf+gXgagugXgjfsf6f/gQfUf0f5fvgVgOgigLgWgHgHgTf7gIgAf5gVgggUf7gCgSgUgffqgVgRgZgigd
+gLgYf/gRgDgMf4fZgIf5gRgUggf/gbgWgegQf1fzf8fwgVgUgKgRgPgWgPgafygHgMgZgggZgUgWgRgSgKgnfif+gNf9gXgPgWgHgVgIgggTf7gUgLgDgggYgOgTgVgVgHgVf3gTgRgTgWgW
+gKgNgMgNgYgVgWgQgHfqgXgHgUgXgagdgigFgHgEgigcgZgqgZgRgGgWgNgTgEgRgMgRgEgYf9gLgWgKgZgTghgdgAgGgTgJgIgIgigIgQggfsgIgcgEgigggNgVgPgJgcgWf4gNgMgXgBgU
+gNgHgRgCgZgEgzgOgIfogZgTgOgFgggMgYgYfxgAgmghgggfgEgPf7gRgaf+gBgDgMgmf/gZgYgPgcgDgcgXgqgKgLfbgSgagcgUgmgRgWgRftgdgTgbgWgLgfgZf/gVgff5gTgFgFghgFgl
+gVgRf3gRgmgZf1f6gRgBgQgigQgdgggjgPgJf/gcf+gJgYgZgbgYgfgHgUgZgFgNgIgjgSgsgWggf4f8gfgXftfxgOf6gVgRgff9gdgXgQgNgVgVgCfzgMgggMgNgEgTgagef/gLgHgVgbgo
+gUgTgGgKgVgUf/gLgNgFgbgWgMgEgYgfgUgJgNgOf/gKgCgcgLgTgagggBglgMgPgdgHgbgkgNgagUgagUgYgMf9gLgEgOgRgVgGgYgQgSgSgLgTgLgLgXgUgWf/gagQgQgVgJgSgWgXgGgX
+gKgYgcgNgcgUgRgNgYgGgPgLgOgOgZgNgbgSf0gXgMgSgegUgjgUgZgYgYgPgLgYgSgWgSgfgJgZgbgXgZgPgqgRgRf6gegVgQgcgYgQgegaf3gUgfgSgigegkgWgTgagMgNgSgPgYgjf7gb
+gPgMggf8gPgJgrgSgTgNgXgQgugUgggMghgnf9gNgdgigbgXgWgWgEgcgjgEgSgTgSgggCgmgMgagQgHgZgggRgJgXgCgSgEgXgbgkgRgYgkgDgTgagcghgTgVgVgDgNgmgFgJgbgOgjf5gj
+gdgVgIgKgNgMgaf2gNgZglgcgJgGgKgMgOgKgUgJgFgOgWgYgigPgUgSgRgMgXgPgLgGgMgYgTgSgDgVgXgQgXgFgZf8gggUgUgQgVghgZgQgEgagJgTgDgOgEgCgcgVf/gLgagTgTgRgZgg
+gFgTgWgOgTgaf1gBgNf5gggOgTf8gOgfgLgLgVgWgMgNgUgQgSf/gUgVgdgTgdgOgSgEgMgngOgYgYgIgagVgCgLgVf/gYgLgOgRgXgVgQgXgYgTgMgcgIgOgLgGgagdgKgOgVgigWgVgGge
+gQgQgSgUgbgYgDgbgTgGgagggSgSgGgNgjgWgKgLgQgPgXgVgYgUgTgQgTgMgUgJgRghgFgkgSgKgVgIgZgTgHgZgXgVgdgggTgXgWgOgXgegGgcgFgTgWgRgPgTgVgcgfgGgWgcgNgYf+gk
+gbgagegRgggUgKgVgQgggegUgIgOgOgPgigggOgggTgVgWgRgYgVgRgfgXgJgbgKgRgVgIgegcgLgPgCgJgUgIgLgNgagigQgCgOf+gPgaghgHgdf/gXgPgLgdgJgPgNgXf1gXgkgMgRgTgV
+gVgTgXgIgGgagPf+gAf7gdgdgKgBgNgQgLgNgNgSf9gRgVgJgegMgRgOgOgOgdgFgGf9gYgQgWgVgdgSgAgMgFf8gNf2glgNgPgDgMgOgMgMgXgFgIgPgOgPgbf/gTgTgXgRgjgbgUgGf3gJ
+gUgSgNgRgUgRgQgCgSgOgdgNgDgSgJgUgIgWgOgWf9gRgOgLgIf9gQgSgYghgYgLgVgMgAgbgagVgZgKgagagGgMgIgOghgdgGgKgBglgLgZf/gZgEgTgLgHgNgOgVgegdgLgUgAgVgJgQgc
+ghgXgKgFgZgTf+gQgVgBghgXgKgWgOgTgVgUf/ghf7gVgEgGgPgHgWgXgQgFgdgdgNgUf/gcgagOgfgMgWgffxgdgPgXgbgIgJgNgLgMgbgbf2gXgNgpgLgHgVgMgcgZgYf/gcgVgKgSgHgd
+gXgKgRgHgdgSf3gSgggigkgYgLgTgWgSgKgof7gegDgHgDgOgXgJgPgsgbgBgPgSgBgVgFgCgAgZgLgLgQf8gLgSgagNgagTgNgDgIgFgXgpf4gKgWgegPgIgSfygMf/gQgHgPgGgMgQgYgR
+gbf9gYgJfpgdffgTgWgUgbgOgEgJgPgLf9f7gJf7gUgOgLgdfzgQgBf8gLgXgDgRgQflgJf2gOgWgWgbf4gXfygGgYf1gdgUgNgRgTgJgLfygQf4f+gLgQgPgJgRgJf+gbgRgUgRgVf1gOgK
+gagLgZgMf+gYf1gDgLf9gZgSgUgRgPgcgLgYgHgVgEgDgCgTgKgNgNgPgGgTgPf+gKgKgEgNgEgTgSgQgDgPgXgBgSgIgWgNgPgIgKgSgkgXgJgXf6gOgKgKgAgQgFgMgOgKgVgPgRgBgMgl
+gDgZgCgNgfgVgKgJgFgUgdgJgMgPgKgVgXgYgFgbgKgMf9gTgVgPgGgNgCgHgLgYgKgTgDghgRgRgVgPgPgGgAgKgSgEgVgPgWgNgIgRgWgTfmgTgIgEgRgBgQgYgXgWgFgQgVgVgZgTf4gS
+gIgCgQgRgagJgCgWgLgLgIgWgTgSgSgjgXgUf3gYghgUgYgQgZf/gJgVgEf+f+gVgGgbfxgNf/gYgQgBgSgFgGgSgMfzgPgRgQgIgRgYgYglgEf+gCgDgOgCgbf2gXgigGgCgTf9gEgTf3f6
+gIf6gPfvfjgefof9f9gFgGf2gQf+gFgEgMfof8gCgbfygKf/gJgNgDf0gNgPfYgYgNf4gIfzgQgKgMgPfjf6fpgPgHgGgCgNgEgRgcgIgMf4gHgAgPgLgCgPf4gQgHf9gLgAfxgEgGf6gQf1
+gEgLf+gZgLgEgGf+gXgMf5gXgZgNgWgFgVgQgQgEgKf7gJgNf5gTgPgHgJgCgGf/gHgJgRgEgMgFgEgRfzgbf+f7gPgVf3gNgBgSgJgNgIgOgRgAgUgNgJgfgYgKgKgOgIgNgKgQgKflgBgH
+f7gNgPgUgcgNgBgJgHfsgJfvgEgKgUgPgagUgIf8gFgJgBgYf9gVf5f4ftgJgDgHgEgef7gRgGgDgIgLf2gIgIgXgJgMf9gEgGgRgKf6gdgEgLgSgLgUgggMgbgIf9gLgOgTgOgLgOgTgAgE
+gGgIgKgLgef/f5gCgHgGgCgEgSgUgJgFgRgRgLgHgUgNgggGgUgFf1gNgHf4gIgAgAgHf+fjfbf+f9gHgJfugAf5f/gAgMgIf+f0f+gBgCgKf/gQgKf1gOgQgFf3gSgHfpfyfwf/fxgigBfS
+gzg3gygrgyg4geg1g3gjg6g3g6gzg4g3g4g7gsgyg1gxg1g4g5gugvg+g5gtgrgzg2g3g1g8gQgbfnfjfngWglgRgbgdftftgUftgfgYgZfrgNgZgUgYgZgffwfrgbfkfnflgbfpfmftgUfW
+flfvgagUgYfufifsfrfogWgYfugZfjftfwgafnflfofpfnfjgVgafogRgbgSfsgYgZgRfhgm
+]], "%s", "")
+	assert(#packed == 55512, "evaluation network data is truncated")
+
+	local at = 1
+	local function nextWeight()
+		local hi, lo = string.byte(packed, at, at + 1)
+		at += 2
+		return value[hi] * 64 + value[lo] - 2048
+	end
+	-- 36 weights as 12 vectors
+	local function nextRow()
+		local row = table.create(12)
+		for k = 1, 12 do
+			local x = nextWeight()
+			local y = nextWeight()
+			row[k] = create(x, y, nextWeight())
+		end
+		return row
+	end
+
+	local rows = table.create(768)
+	for i = 1, 768 do
+		rows[i] = nextRow()
+	end
+	local bias, outOwn, outOpp = nextRow(), nextRow(), nextRow()
+
+	-- inputW / inputB[piece + 7][square]: the same feature seen from White's and Black's side
+	local inputW, inputB = table.create(13), table.create(13)
+	for piece = -6, 6 do
+		if piece ~= 0 then
+			local kind = (math.abs(piece) - 1) * 64
+			local forW, forB = table.create(99, bias), table.create(99, bias)
+			for rank = 0, 7 do
+				for file = 0, 7 do
+					local square = 22 + file + rank * 10
+					forW[square] = rows[((piece > 0) and 0 or 384) + kind + rank * 8 + file + 1]
+					forB[square] = rows[((piece < 0) and 0 or 384) + kind + (7 - rank) * 8 + file + 1]
+				end
+			end
+			inputW[piece + 7], inputB[piece + 7] = forW, forB
+		end
+	end
+
+	PureChess.Net = {
+		inputW = inputW,
+		inputB = inputB,
+		bias = bias,
+		outOwn = outOwn,
+		outOpp = outOpp,
+		outBias = -496,
+		outScale = 210,
+	}
+end
+
+-- ============================================================================
+
+-- 2b. SEARCH CORE (PIECE LISTS, ADDITIVE HASHING, SMALL NEURAL EVALUATION)
+-- ============================================================================
+do
+	local band, extract, rshift = bit32.band, bit32.extract, bit32.rshift
+	local abs, floor, min, max, log = math.abs, math.floor, math.min, math.max, math.log
+	local vclamp, vdot = vector.clamp, vector.dot
+	local clock = os.clock
+
+	local MATE, INF, MATE_BOUND, MAX_PLY = 30000, 32000, 29000, 60
+	local MOVE_SPAN = 131072 -- list entries are score * MOVE_SPAN + move, so one number sorts and decodes
+	local OFF = 0 / 0 -- NaN fails every comparison: off-board squares are never empty, own or enemy
+	local START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+	-- Move layout: from + to * 128 + flag * 16384
+	-- flag: 0 normal, 1 double push, 2 en passant, 3 castling, 4..7 promotion to N, B, R, Q
+	local KNIGHT_DIRS = { -21, -19, -12, -8, 8, 12, 19, 21 }
+	local BISHOP_DIRS = { -11, -9, 9, 11 }
+	local ROOK_DIRS = { -10, -1, 1, 10 }
+	local KING_DIRS = { -11, -10, -9, -1, 1, 9, 10, 11 }
+	local PIECE_VALUE = { 100, 320, 330, 500, 950, 20000 }
+	local PROMO_CHAR = { "n", "b", "r", "q" }
+	local PIECE_ID = { p = 1, n = 2, b = 3, r = 4, q = 5, k = 6 }
+
+	-- LINE_STEP / LINE_KIND are indexed by (target - origin + 78): the step along a shared line and
+	-- the slider type that uses it (3 diagonal, 4 straight, 0 not aligned)
+	local LINE_STEP, LINE_KIND = table.create(160, 0), table.create(160, 0)
+	local KNIGHT_HIT = table.create(160, false)
+	for _, d in ipairs(BISHOP_DIRS) do
+		for k = 1, 7 do
+			if abs(d * k) <= 77 then
+				LINE_STEP[d * k + 78] = d
+				LINE_KIND[d * k + 78] = 3
+			end
+		end
+	end
+	for _, d in ipairs(ROOK_DIRS) do
+		for k = 1, 7 do
+			LINE_STEP[d * k + 78] = d
+			LINE_KIND[d * k + 78] = 4
+		end
+	end
+	for _, d in ipairs(KNIGHT_DIRS) do
+		KNIGHT_HIT[d + 78] = true
+	end
+
+	local CASTLE_KEEP = table.create(128, 15)
+	CASTLE_KEEP[22], CASTLE_KEEP[26], CASTLE_KEEP[29] = 13, 12, 14
+	CASTLE_KEEP[92], CASTLE_KEEP[96], CASTLE_KEEP[99] = 7, 3, 11
+
+	-- Additive Zobrist keys: 47-bit integers, so a full position sum stays exact in a double
+	local Z_PIECE, Z_CASTLE, Z_EP, Z_SIDE = {}, {}, {}, 0
+	do
+		local a, b = 12345, 67890
+		local function nextRandom()
+			a = a * 40014 % 2147483563
+			b = b * 40692 % 2147483399
+			local z = a - b
+			return z < 1 and z + 2147483562 or z
+		end
+		local function nextKey()
+			local hi = nextRandom() % 8388608
+			return hi * 16777216 + nextRandom() % 16777216
+		end
+		for p = -6, 6 do
+			local row = table.create(128, 0)
+			Z_PIECE[p + 7] = row
+			if p ~= 0 then
+				for i = 0, 63 do
+					row[22 + i % 8 + (i // 8) * 10] = nextKey()
+				end
+			end
+		end
+		for c = 0, 15 do
+			Z_CASTLE[c + 1] = nextKey()
+		end
+		for f = 1, 8 do
+			Z_EP[f] = nextKey()
+		end
+		Z_SIDE = nextKey()
+	end
+
+	local LMR = {}
+	for d = 1, 63 do
+		local row = table.create(63, 0)
+		for m = 1, 63 do
+			row[m] = floor(0.77 + log(d) * log(m) / 2.36)
+		end
+		LMR[d] = row
+	end
+
+	-- Board: signed pieces on a 10x12 mailbox plus one piece list per side ([1] king, [65] count)
+	local sq = table.create(128, OFF)
+	local slotOf = table.create(128, 0)
+	local whites, blacks = table.create(65, 0), table.create(65, 0)
+
+	-- Per-ply undo data and scratch lists (ply starts at 1 in the tables)
+	local uMove, uPiece, uCap, uCapSq, uSlot = {}, {}, {}, {}, {}
+	local capList, quietList, badList = {}, {}, {}
+	local killer1, killer2, staticEval = {}, {}, {}
+	for p = 1, MAX_PLY + 12 do
+		uMove[p], uPiece[p], uCap[p], uCapSq[p], uSlot[p] = 0, 0, 0, 0, 0
+		capList[p], quietList[p], badList[p] = table.create(64, 0), table.create(160, 0), table.create(32, 0)
+		killer1[p], killer2[p], staticEval[p] = 0, 0, 0
+	end
+
+	local TT_SIZE = 131072
+	local ttKey, ttMove = table.create(TT_SIZE, -1), table.create(TT_SIZE, 0)
+	local ttScore, ttInfo = table.create(TT_SIZE, 0), table.create(TT_SIZE, 0) -- info = depth * 4 + bound (1 exact, 2 lower, 3 upper)
+	local historyW, historyB = table.create(16384, 0), table.create(16384, 0)
+	local counterMove = table.create(1792, 0)
+
+	local gameKeys, rootIndex = {}, 1 -- position keys of the game so far, then of the current line
+	local nodes, nextCheck, rootBest = 0, 0, 0
+	local deadline, lastYield, cancelled = 0, 0, nil
+	-- The board, stacks and counters above are shared and the search yields, so the newest call owns them
+	local searchSerial = 0
+	-- Forward pruning pays off only with depth behind it; a deliberately shallow request runs without it
+	local selective = true
+	local ABORT = {}
+
+	function PureChess.clearTT()
+		for i = 1, TT_SIZE do
+			ttKey[i] = -1
+		end
+		for i = 1, 16384 do
+			historyW[i], historyB[i] = 0, 0
+		end
+		for i = 1, 1792 do
+			counterMove[i] = 0
+		end
+	end
+
+	-- ------------------------------------------------------------------------
+	-- Evaluation network: 768 inputs -> 36 x 2 perspectives -> 1, squared clipped ReLU.
+	-- Weights are small integers, so 32-bit vector maths stays exact.
+	-- ------------------------------------------------------------------------
+	local NET = PureChess.Net
+	local inputW, inputB = NET.inputW, NET.inputB
+	local outOwn, outOpp, outBias, outScale = NET.outOwn, NET.outOpp, NET.outBias, NET.outScale
+	local V_ZERO, V_ONE = vector.create(0, 0, 0), vector.create(181, 181, 181)
+	local ownAccW, ownAccB, accW, accB, accReady = {}, {}, {}, {}, {}
+	for p = 1, MAX_PLY + 12 do
+		ownAccW[p], ownAccB[p] = table.create(12, V_ZERO), table.create(12, V_ZERO)
+		accW[p], accB[p], accReady[p] = ownAccW[p], ownAccB[p], false
+	end
+
+	local function resetAccumulator()
+		local w, b = ownAccW[1], ownAccB[1]
+		for k = 1, 12 do
+			w[k], b[k] = NET.bias[k], NET.bias[k]
+		end
+		for _, list in ipairs({ whites, blacks }) do
+			for i = 1, list[65] do
+				local s = list[i]
+				local iw, ib = inputW[sq[s] + 7][s], inputB[sq[s] + 7][s]
+				for k = 1, 12 do
+					w[k] = w[k] + iw[k]
+					b[k] = b[k] + ib[k]
+				end
+			end
+		end
+		accW[1], accB[1], accReady[1] = w, b, true
+	end
+
+	-- out = prev - x + y [- z [+ w]], written out because this runs once per evaluated position
+	local function shift2(o, p, x, y)
+		o[1] = p[1] - x[1] + y[1]
+		o[2] = p[2] - x[2] + y[2]
+		o[3] = p[3] - x[3] + y[3]
+		o[4] = p[4] - x[4] + y[4]
+		o[5] = p[5] - x[5] + y[5]
+		o[6] = p[6] - x[6] + y[6]
+		o[7] = p[7] - x[7] + y[7]
+		o[8] = p[8] - x[8] + y[8]
+		o[9] = p[9] - x[9] + y[9]
+		o[10] = p[10] - x[10] + y[10]
+		o[11] = p[11] - x[11] + y[11]
+		o[12] = p[12] - x[12] + y[12]
+	end
+	local function shift3(o, p, x, y, z)
+		o[1] = p[1] - x[1] + y[1] - z[1]
+		o[2] = p[2] - x[2] + y[2] - z[2]
+		o[3] = p[3] - x[3] + y[3] - z[3]
+		o[4] = p[4] - x[4] + y[4] - z[4]
+		o[5] = p[5] - x[5] + y[5] - z[5]
+		o[6] = p[6] - x[6] + y[6] - z[6]
+		o[7] = p[7] - x[7] + y[7] - z[7]
+		o[8] = p[8] - x[8] + y[8] - z[8]
+		o[9] = p[9] - x[9] + y[9] - z[9]
+		o[10] = p[10] - x[10] + y[10] - z[10]
+		o[11] = p[11] - x[11] + y[11] - z[11]
+		o[12] = p[12] - x[12] + y[12] - z[12]
+	end
+
+	-- Bring the accumulator of `ply` up to date from the previous ply's move
+	local function accumulate(ply)
+		local prev = ply - 1
+		if not accReady[prev] then
+			accumulate(prev)
+		end
+		accReady[ply] = true
+		local m = uMove[prev]
+		if m == 0 then
+			accW[ply], accB[ply] = accW[prev], accB[prev]
+			return
+		end
+		local from, to, fl = band(m, 127), extract(m, 7, 7), rshift(m, 14)
+		local pc, cap = uPiece[prev], uCap[prev]
+		local np = pc
+		if fl >= 4 then
+			np = pc * (fl - 2)
+		end
+		local w, b, pw, pb = ownAccW[ply], ownAccB[ply], accW[prev], accB[prev]
+		accW[ply], accB[ply] = w, b
+		if cap ~= 0 then
+			local cs = uCapSq[prev]
+			shift3(w, pw, inputW[pc + 7][from], inputW[np + 7][to], inputW[cap + 7][cs])
+			shift3(b, pb, inputB[pc + 7][from], inputB[np + 7][to], inputB[cap + 7][cs])
+		else
+			shift2(w, pw, inputW[pc + 7][from], inputW[np + 7][to])
+			shift2(b, pb, inputB[pc + 7][from], inputB[np + 7][to])
+			if fl == 3 then
+				local rook = (pc > 0) and 11 or 3
+				local rf, rt = to - 2, to + 1
+				if to > from then
+					rf, rt = to + 1, to - 1
+				end
+				shift2(w, w, inputW[rook][rf], inputW[rook][rt])
+				shift2(b, b, inputB[rook][rf], inputB[rook][rt])
+			end
+		end
+	end
+
+	-- A lone king against mating material: steer it to the edge by hand, which the net learns poorly
+	local function mopUp(side)
+		local strong, weak, colour = whites, blacks, 1
+		if whites[65] == 1 then
+			strong, weak, colour = blacks, whites, -1
+		end
+		if weak[65] ~= 1 or strong[65] < 2 then
+			return nil
+		end
+		local material = 0
+		for i = 2, strong[65] do
+			local t = abs(sq[strong[i]])
+			if t == 1 then
+				return nil
+			end
+			material += PIECE_VALUE[t]
+		end
+		if material < 500 then
+			return nil
+		end
+		local wk, lk = strong[1] - 22, weak[1] - 22
+		local wf, wr = wk % 10, wk // 10
+		local lf, lr = lk % 10, lk // 10
+		local fromCentre = max(3 - lf, lf - 4) + max(3 - lr, lr - 4)
+		local apart = abs(wf - lf) + abs(wr - lr)
+		return colour * side * (2000 + material + 20 * fromCentre + 8 * (14 - apart))
+	end
+
+	local function evaluate(side, ply)
+		if whites[65] == 1 or blacks[65] == 1 then
+			local driven = mopUp(side)
+			if driven then
+				return driven
+			end
+		end
+		if not accReady[ply] then
+			accumulate(ply)
+		end
+		local us, them = accW[ply], accB[ply]
+		if side ~= 1 then
+			us, them = them, us
+		end
+		local sum = 0
+		for k = 1, 12 do
+			local c = vclamp(us[k], V_ZERO, V_ONE)
+			sum += vdot(c * c, outOwn[k])
+			c = vclamp(them[k], V_ZERO, V_ONE)
+			sum += vdot(c * c, outOpp[k])
+		end
+		local v = floor((floor(sum / 181) + outBias) * outScale / 11584)
+		if v > 20000 then
+			return 20000
+		elseif v < -20000 then
+			return -20000
+		end
+		return v
+	end
+
+	-- ------------------------------------------------------------------------
+	-- Attacks, move generation, make / undo
+	-- ------------------------------------------------------------------------
+	local function isAttacked(target, by)
+		local b = sq
+		local kn = 2 * by
+		for i = 1, 8 do
+			if b[target + KNIGHT_DIRS[i]] == kn then
+				return true
+			end
+		end
+		for i = 1, 4 do
+			local d = BISHOP_DIRS[i]
+			local c = target + d
+			local p = b[c]
+			if p == 0 then
+				repeat
+					c += d
+					p = b[c]
+				until p ~= 0
+				p = p * by
+				if p == 3 or p == 5 then
+					return true
+				end
+			else
+				p = p * by
+				if p == 3 or p == 5 or p == 6 or (p == 1 and d * by < 0) then
+					return true
+				end
+			end
+		end
+		for i = 1, 4 do
+			local d = ROOK_DIRS[i]
+			local c = target + d
+			local p = b[c]
+			if p == 0 then
+				repeat
+					c += d
+					p = b[c]
+				until p ~= 0
+				p = p * by
+				if p == 4 or p == 5 then
+					return true
+				end
+			else
+				p = p * by
+				if p == 4 or p == 5 or p == 6 then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	local function genCaptures(side, ep, out)
+		local b, n = sq, 0
+		local own = (side == 1) and whites or blacks
+		local up = 10 * side
+		for i = 1, own[65] do
+			local from = own[i]
+			local pt = b[from] * side
+			if pt == 1 then
+				local f = from + up
+				local promotes = (from - 60.5) * side > 21
+				for d = -1, 1, 2 do
+					local t = f + d
+					local v = -b[t] * side
+					if v > 0 then
+						local m = from + t * 128
+						if promotes then
+							out[n + 1] = (v + 5) * 16 * MOVE_SPAN + m + 114688
+							out[n + 2] = v * 16 * MOVE_SPAN + m + 65536
+							n += 2
+						else
+							n += 1
+							out[n] = (v * 16 - 1) * MOVE_SPAN + m
+						end
+					elseif t == ep then
+						n += 1
+						out[n] = 15 * MOVE_SPAN + from + t * 128 + 32768
+					end
+				end
+				if promotes and b[f] == 0 then
+					out[n + 1] = 80 * MOVE_SPAN + from + f * 128 + 114688
+					out[n + 2] = 8 * MOVE_SPAN + from + f * 128 + 65536
+					n += 2
+				end
+			elseif pt == 2 or pt == 6 then
+				local dirs = (pt == 2) and KNIGHT_DIRS or KING_DIRS
+				for k = 1, 8 do
+					local t = from + dirs[k]
+					local v = -b[t] * side
+					if v > 0 then
+						n += 1
+						out[n] = (v * 16 - pt) * MOVE_SPAN + from + t * 128
+					end
+				end
+			else
+				if pt ~= 4 then
+					for k = 1, 4 do
+						local d = BISHOP_DIRS[k]
+						local t = from + d
+						local v = b[t]
+						while v == 0 do
+							t += d
+							v = b[t]
+						end
+						v = -v * side
+						if v > 0 then
+							n += 1
+							out[n] = (v * 16 - pt) * MOVE_SPAN + from + t * 128
+						end
+					end
+				end
+				if pt ~= 3 then
+					for k = 1, 4 do
+						local d = ROOK_DIRS[k]
+						local t = from + d
+						local v = b[t]
+						while v == 0 do
+							t += d
+							v = b[t]
+						end
+						v = -v * side
+						if v > 0 then
+							n += 1
+							out[n] = (v * 16 - pt) * MOVE_SPAN + from + t * 128
+						end
+					end
+				end
+			end
+		end
+		return n
+	end
+
+	local function genQuiets(side, castle, inCheck, history, out)
+		local b, n = sq, 0
+		local own = (side == 1) and whites or blacks
+		for i = 1, own[65] do
+			local from = own[i]
+			local pt = b[from] * side
+			if pt == 1 then
+				local t = from + 10 * side
+				local rel = (from - 60.5) * side
+				if b[t] == 0 and rel <= 21 then
+					local m = from + t * 128
+					n += 1
+					out[n] = history[m] * MOVE_SPAN + m
+					if rel < -21 then
+						t += 10 * side
+						if b[t] == 0 then
+							m = from + t * 128
+							n += 1
+							out[n] = history[m] * MOVE_SPAN + m + 16384
+						end
+					end
+				end
+			elseif pt == 2 or pt == 6 then
+				local dirs = (pt == 2) and KNIGHT_DIRS or KING_DIRS
+				for k = 1, 8 do
+					local t = from + dirs[k]
+					if b[t] == 0 then
+						local m = from + t * 128
+						n += 1
+						out[n] = history[m] * MOVE_SPAN + m
+					end
+				end
+				if pt == 6 and castle ~= 0 and not inCheck then
+					local bits = (side == 1) and castle or rshift(castle, 2)
+					if band(bits, 1) ~= 0 and b[from + 1] == 0 and b[from + 2] == 0 and not isAttacked(from + 1, -side) then
+						local m = from + (from + 2) * 128
+						n += 1
+						out[n] = history[m] * MOVE_SPAN + m + 49152
+					end
+					if band(bits, 2) ~= 0 and b[from - 1] == 0 and b[from - 2] == 0 and b[from - 3] == 0 and not isAttacked(from - 1, -side) then
+						local m = from + (from - 2) * 128
+						n += 1
+						out[n] = history[m] * MOVE_SPAN + m + 49152
+					end
+				end
+			else
+				if pt ~= 4 then
+					for k = 1, 4 do
+						local d = BISHOP_DIRS[k]
+						local t = from + d
+						while b[t] == 0 do
+							local m = from + t * 128
+							n += 1
+							out[n] = history[m] * MOVE_SPAN + m
+							t += d
+						end
+					end
+				end
+				if pt ~= 3 then
+					for k = 1, 4 do
+						local d = ROOK_DIRS[k]
+						local t = from + d
+						while b[t] == 0 do
+							local m = from + t * 128
+							n += 1
+							out[n] = history[m] * MOVE_SPAN + m
+							t += d
+						end
+					end
+				end
+			end
+		end
+		return n
+	end
+
+	local function undoMove(m, side, ply)
+		local b = sq
+		local from, to, fl = band(m, 127), extract(m, 7, 7), rshift(m, 14)
+		local own, opp = whites, blacks
+		if side ~= 1 then
+			own, opp = blacks, whites
+		end
+		if fl == 3 then
+			local rf, rt = to - 2, to + 1
+			if to > from then
+				rf, rt = to + 1, to - 1
+			end
+			local k = slotOf[rt]
+			b[rf] = b[rt]
+			b[rt] = 0
+			own[k] = rf
+			slotOf[rf] = k
+		end
+		local i = slotOf[to]
+		b[to] = 0
+		b[from] = uPiece[ply]
+		own[i] = from
+		slotOf[from] = i
+		local cap = uCap[ply]
+		if cap ~= 0 then
+			local n = opp[65] + 1
+			local cs, j = uCapSq[ply], uSlot[ply]
+			opp[65] = n
+			slotOf[opp[n]] = n
+			opp[j] = cs
+			slotOf[cs] = j
+			b[cs] = cap
+		end
+	end
+
+	-- Plays a pseudo-legal move. Returns the new key, en passant square, castling rights and
+	-- whether the opponent is in check, or nil (move taken back) when it leaves the own king hanging.
+	local function makeMove(m, side, ply, key, ep, castle, inCheck)
+		local b = sq
+		local from, to, fl = band(m, 127), extract(m, 7, 7), rshift(m, 14)
+		local own, opp = whites, blacks
+		if side ~= 1 then
+			own, opp = blacks, whites
+		end
+		local pc = b[from]
+		local cs = to
+		if fl == 2 then
+			cs = to - 10 * side
+		end
+		local cap = b[cs]
+		if cap ~= 0 then
+			local j, n = slotOf[cs], opp[65]
+			local last = opp[n]
+			opp[j] = last
+			slotOf[last] = j
+			opp[65] = n - 1
+			uSlot[ply] = j
+			if fl == 2 then
+				b[cs] = 0
+			end
+		end
+		local np = pc
+		if fl >= 4 then
+			np = pc * (fl - 2)
+		end
+		local i = slotOf[from]
+		b[from] = 0
+		b[to] = np
+		own[i] = to
+		slotOf[to] = i
+		uMove[ply], uPiece[ply], uCap[ply], uCapSq[ply] = m, pc, cap, cs
+		accReady[ply + 1] = false
+
+		local nk = key + side * Z_SIDE - Z_PIECE[pc + 7][from] + Z_PIECE[np + 7][to]
+		if fl == 3 then
+			local rf, rt = to - 2, to + 1
+			if to > from then
+				rf, rt = to + 1, to - 1
+			end
+			local k = slotOf[rf]
+			b[rt] = b[rf]
+			b[rf] = 0
+			own[k] = rt
+			slotOf[rt] = k
+			local zr = Z_PIECE[4 * side + 7]
+			nk += zr[rt] - zr[rf]
+		end
+
+		-- Own king safe? Only a piece that stood on a line with the king can uncover an attack
+		local king = own[1]
+		if inCheck or i == 1 or fl == 2 then
+			if isAttacked(king, -side) then
+				undoMove(m, side, ply)
+				return nil
+			end
+		else
+			local d = from - king + 78
+			local kind = LINE_KIND[d]
+			if kind ~= 0 then
+				local step = LINE_STEP[d]
+				local c = king + step
+				local p = b[c]
+				while p == 0 do
+					c += step
+					p = b[c]
+				end
+				p = -p * side
+				if p == kind or p == 5 then
+					undoMove(m, side, ply)
+					return nil
+				end
+			end
+		end
+
+		if cap ~= 0 then
+			nk -= Z_PIECE[cap + 7][cs]
+		end
+		if ep ~= 0 then
+			nk -= Z_EP[(ep - 2) % 10 + 1]
+		end
+		local nep = 0
+		if fl == 1 and (b[to - 1] == -side or b[to + 1] == -side) then
+			nep = from + 10 * side
+			nk += Z_EP[(nep - 2) % 10 + 1]
+		end
+		if castle ~= 0 then
+			local kept = band(castle, CASTLE_KEEP[from], CASTLE_KEEP[to])
+			if kept ~= castle then
+				nk += Z_CASTLE[kept + 1] - Z_CASTLE[castle + 1]
+				castle = kept
+			end
+		end
+
+		-- Does it give check? Direct attack from the new square, or a line opened behind the piece
+		local target = opp[1]
+		if fl == 2 or fl == 3 then
+			return nk, nep, castle, isAttacked(target, side)
+		end
+		local pt = np * side
+		local d = target - to
+		if pt == 1 then
+			d = d * side
+			if d == 9 or d == 11 then
+				return nk, nep, castle, true
+			end
+		elseif pt == 2 then
+			if KNIGHT_HIT[d + 78] then
+				return nk, nep, castle, true
+			end
+		elseif pt ~= 6 then
+			local kind = LINE_KIND[d + 78]
+			if kind ~= 0 and (pt == kind or pt == 5) then
+				local step = LINE_STEP[d + 78]
+				local c = to + step
+				while b[c] == 0 do
+					c += step
+				end
+				if c == target then
+					return nk, nep, castle, true
+				end
+			end
+		end
+		d = from - target + 78
+		local kind = LINE_KIND[d]
+		if kind ~= 0 then
+			local step = LINE_STEP[d]
+			local c = target + step
+			local p = b[c]
+			while p == 0 do
+				c += step
+				p = b[c]
+			end
+			p = p * side
+			return nk, nep, castle, p == kind or p == 5
+		end
+		return nk, nep, castle, false
+	end
+
+	-- ------------------------------------------------------------------------
+	-- Static exchange evaluation
+	-- ------------------------------------------------------------------------
+	local lvaSquare = 0
+	local function leastAttacker(to, side)
+		local b = sq
+		local c = to - 10 * side - 1
+		if b[c] == side then
+			lvaSquare = c
+			return 1
+		end
+		if b[c + 2] == side then
+			lvaSquare = c + 2
+			return 1
+		end
+		for i = 1, 8 do
+			c = to + KNIGHT_DIRS[i]
+			if b[c] == 2 * side then
+				lvaSquare = c
+				return 2
+			end
+		end
+		local best = 9
+		for i = 1, 4 do
+			local d = BISHOP_DIRS[i]
+			c = to + d
+			local p = b[c]
+			local adjacent = p ~= 0
+			while p == 0 do
+				c += d
+				p = b[c]
+			end
+			p = p * side
+			if (p == 3 or p == 5 or (p == 6 and adjacent)) and p < best then
+				best = p
+				lvaSquare = c
+			end
+		end
+		if best == 3 then
+			return 3
+		end
+		for i = 1, 4 do
+			local d = ROOK_DIRS[i]
+			c = to + d
+			local p = b[c]
+			local adjacent = p ~= 0
+			while p == 0 do
+				c += d
+				p = b[c]
+			end
+			p = p * side
+			if (p == 4 or p == 5 or (p == 6 and adjacent)) and p < best then
+				best = p
+				lvaSquare = c
+			end
+		end
+		return best == 9 and 0 or best
+	end
+
+	local seeSq, seePc = table.create(34, 0), table.create(34, 0)
+	-- True when the exchange started by capture `m` nets at least `threshold`
+	local function exchangeAtLeast(m, side, threshold)
+		local b = sq
+		local from, to, fl = band(m, 127), extract(m, 7, 7), rshift(m, 14)
+		if fl >= 3 then
+			return true
+		end
+		local gain = -threshold
+		if fl == 2 then
+			gain += 100
+		elseif b[to] ~= 0 then
+			gain += PIECE_VALUE[abs(b[to])]
+		end
+		if gain < 0 then
+			return false
+		end
+		gain = PIECE_VALUE[abs(b[from])] - gain
+		if gain <= 0 then
+			return true
+		end
+		local n = 1
+		seeSq[1], seePc[1] = from, b[from]
+		b[from] = 0
+		if fl == 2 then
+			local cs = to - 10 * side
+			n = 2
+			seeSq[2], seePc[2] = cs, b[cs]
+			b[cs] = 0
+		end
+		local mover, winning = -side, true
+		while true do
+			local t = leastAttacker(to, mover)
+			if t == 0 then
+				break
+			end
+			local s = lvaSquare
+			if t == 6 then
+				if leastAttacker(to, -mover) == 0 then
+					winning = not winning
+				end
+				break
+			end
+			winning = not winning
+			gain = PIECE_VALUE[t] - gain
+			if gain < (winning and 1 or 0) then
+				break
+			end
+			n += 1
+			seeSq[n], seePc[n] = s, b[s]
+			b[s] = 0
+			mover = -mover
+		end
+		for i = n, 1, -1 do
+			b[seeSq[i]] = seePc[i]
+		end
+		return winning
+	end
+
+	-- ------------------------------------------------------------------------
+	-- Search
+	-- ------------------------------------------------------------------------
+	local function checkStop()
+		nextCheck = nodes + 128
+		if cancelled and cancelled() then
+			error(ABORT, 0)
+		end
+		local now = clock()
+		if now >= deadline then
+			error(ABORT, 0)
+		end
+		if now - lastYield >= 0.012 then
+			local serial = searchSerial
+			task.wait()
+			if serial ~= searchSerial then
+				error(ABORT, 0) -- a newer search took over while this one slept
+			end
+			lastYield = clock()
+			if lastYield >= deadline or (cancelled and cancelled()) then
+				error(ABORT, 0)
+			end
+		end
+	end
+
+	-- Moves the best remaining entry to position i and returns its move
+	local function pickNext(list, i, n)
+		local top, at = list[i], i
+		for j = i + 1, n do
+			local v = list[j]
+			if v > top then
+				top, at = v, j
+			end
+		end
+		if at ~= i then
+			list[at] = list[i]
+			list[i] = top
+		end
+		return band(top, 131071)
+	end
+
+	local function qsearch(alpha, beta, ply, side, key, ep, castle, inCheck)
+		nodes += 1
+		if nodes >= nextCheck then
+			checkStop()
+		end
+		local slot = key % TT_SIZE + 1
+		local hashMove = 0
+		if ttKey[slot] == key then
+			local sc, bound = ttScore[slot], band(ttInfo[slot], 3)
+			if sc > MATE_BOUND then
+				sc -= ply - 1
+			elseif sc < -MATE_BOUND then
+				sc += ply - 1
+			end
+			hashMove = ttMove[slot]
+			if beta - alpha == 1 and (bound == 1 or (bound == 2 and sc >= beta) or (bound == 3 and sc <= alpha)) then
+				return sc
+			end
+		end
+		local best, stand, alpha0, bestMove = -MATE + ply - 1, 0, alpha, 0
+		if not inCheck then
+			stand = evaluate(side, ply)
+			if stand >= beta or ply > MAX_PLY then
+				return stand
+			end
+			best = stand
+			if stand > alpha then
+				alpha = stand
+			end
+		elseif ply > MAX_PLY then
+			return evaluate(side, ply)
+		end
+
+		local list = capList[ply]
+		local n = genCaptures(side, ep, list)
+		if inCheck then
+			local quiets = quietList[ply]
+			local count = genQuiets(side, castle, true, (side == 1) and historyW or historyB, quiets)
+			for i = 1, count do
+				list[n + i] = quiets[i] - 13107200000
+			end
+			n += count
+		end
+		if hashMove ~= 0 then
+			for i = 1, n do
+				if band(list[i], 131071) == hashMove then
+					list[i] = 65536000000 + hashMove
+					break
+				end
+			end
+		end
+		local b = sq
+		for i = 1, n do
+			local m = pickNext(list, i, n)
+			local fl = rshift(m, 14)
+			local try = true
+			if not inCheck then
+				if fl == 4 then
+					try = false
+				elseif fl < 4 then
+					local victim = 100
+					if fl ~= 2 then
+						victim = PIECE_VALUE[abs(b[extract(m, 7, 7)])]
+					end
+					local reach = stand + victim + 150
+					if reach <= alpha then
+						if reach > best then
+							best = reach
+						end
+						try = false
+					elseif fl == 0 then
+						local attacker = abs(b[band(m, 127)])
+						if victim < PIECE_VALUE[attacker] and attacker ~= 6 and not exchangeAtLeast(m, side, 0) then
+							try = false
+						end
+					end
+				end
+			end
+			if try then
+				local nk, nep, nc, check = makeMove(m, side, ply, key, ep, castle, inCheck)
+				if nk then
+					local v = -qsearch(-beta, -alpha, ply + 1, -side, nk, nep, nc, check)
+					undoMove(m, side, ply)
+					if v > best then
+						best = v
+						if v > alpha then
+							alpha = v
+							bestMove = m
+							if v >= beta then
+								break
+							end
+						end
+					end
+				end
+			end
+		end
+		if ttKey[slot] ~= key or ttInfo[slot] < 4 then
+			local sc = best
+			if sc > MATE_BOUND then
+				sc += ply - 1
+			elseif sc < -MATE_BOUND then
+				sc -= ply - 1
+			end
+			ttKey[slot], ttMove[slot], ttScore[slot] = key, bestMove, sc
+			ttInfo[slot] = (best >= beta) and 2 or ((best > alpha0) and 1 or 3)
+		end
+		return best
+	end
+
+	local function hasPieces(side)
+		local own = (side == 1) and whites or blacks
+		for i = 2, own[65] do
+			if sq[own[i]] ~= side then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function search(depth, alpha, beta, ply, side, key, ep, castle, half, inCheck, allowNull, prevMove)
+		if ply > 1 then
+			if half >= 4 then
+				if half >= 100 then
+					return 0
+				end
+				local at = rootIndex + ply - 1
+				for i = at - 4, max(1, at - half), -2 do
+					if gameKeys[i] == key then
+						return 0
+					end
+				end
+			end
+			if alpha < -MATE + ply - 1 then
+				alpha = -MATE + ply - 1
+			end
+			if beta > MATE - ply then
+				beta = MATE - ply
+			end
+			if alpha >= beta then
+				return alpha
+			end
+		end
+		if inCheck then
+			depth += 1
+		end
+		if depth <= 0 then
+			return qsearch(alpha, beta, ply, side, key, ep, castle, inCheck)
+		end
+		nodes += 1
+		if nodes >= nextCheck then
+			checkStop()
+		end
+		if ply > MAX_PLY then
+			return evaluate(side, ply)
+		end
+
+		local pvNode = beta - alpha > 1
+		local slot = key % TT_SIZE + 1
+		local hashMove = 0
+		if ttKey[slot] == key then
+			hashMove = ttMove[slot]
+			local info = ttInfo[slot]
+			if ply > 1 and not pvNode and rshift(info, 2) >= depth then
+				local sc, bound = ttScore[slot], band(info, 3)
+				if sc > MATE_BOUND then
+					sc -= ply - 1
+				elseif sc < -MATE_BOUND then
+					sc += ply - 1
+				end
+				if bound == 1 or (bound == 2 and sc >= beta) or (bound == 3 and sc <= alpha) then
+					return sc
+				end
+			end
+		end
+		if ply == 1 and rootBest ~= 0 then
+			hashMove = rootBest
+		end
+
+		local eval, improving = -INF, false
+		if not inCheck then
+			eval = evaluate(side, ply)
+			improving = ply >= 3 and eval > staticEval[ply - 2]
+		end
+		staticEval[ply] = eval
+
+		if selective and not pvNode and not inCheck and beta < MATE_BOUND and beta > -MATE_BOUND then
+			if depth <= 6 and eval - 75 * (improving and depth - 1 or depth) >= beta then
+				return eval
+			end
+			if depth <= 2 and eval + 250 * depth < alpha then
+				local v = qsearch(alpha, beta, ply, side, key, ep, castle, false)
+				if v < alpha then
+					return v
+				end
+			end
+			if allowNull and depth >= 3 and eval >= beta and hasPieces(side) then
+				local r = 3 + depth // 4 + min(3, (eval - beta) // 200)
+				local nk = key + side * Z_SIDE
+				if ep ~= 0 then
+					nk -= Z_EP[(ep - 2) % 10 + 1]
+				end
+				gameKeys[rootIndex + ply] = nk
+				uMove[ply] = 0
+				accReady[ply + 1] = false
+				local v = -search(depth - 1 - r, -beta, -beta + 1, ply + 1, -side, nk, 0, castle, 0, false, false, 0)
+				if v >= beta then
+					return v > MATE_BOUND and beta or v
+				end
+			end
+		end
+		if selective and depth >= 4 and hashMove == 0 then
+			depth -= 1
+		end
+
+		local b = sq
+		local history = (side == 1) and historyW or historyB
+		local caps, quiets, bad = capList[ply], quietList[ply], badList[ply]
+		local k1, k2 = killer1[ply], killer2[ply]
+		local counter = (prevMove ~= 0) and counterMove[prevMove] or 0
+		local best, bestMove, alpha0 = -INF, 0, alpha
+		local legal, quietsTried, badCount, quietAt = 0, 0, 0, 0
+		local stage, i, n = 0, 0, -1
+		local skipQuiets = false
+		local prunable = selective and ply > 1 and not inCheck
+
+		-- Stages: 0 hash move, 1 winning captures, 2 quiet moves, 3 losing captures
+		while true do
+			local m, quiet = 0, false
+			if stage == 0 then
+				stage = 1
+				if hashMove == 0 or not (b[band(hashMove, 127)] * side > 0) then
+					continue
+				end
+				m = hashMove
+				local fl = rshift(m, 14)
+				quiet = fl < 4 and fl ~= 2 and b[extract(m, 7, 7)] == 0
+			elseif stage == 1 then
+				if n < 0 then
+					n = genCaptures(side, ep, caps)
+					i = 0
+				end
+				if i >= n then
+					stage, n = 2, -1
+					continue
+				end
+				i += 1
+				m = pickNext(caps, i, n)
+				if m == hashMove then
+					continue
+				end
+				if m < 32768 then
+					local attacker = abs(b[band(m, 127)])
+					if attacker ~= 6 and PIECE_VALUE[abs(b[extract(m, 7, 7)])] < PIECE_VALUE[attacker] and not exchangeAtLeast(m, side, 0) then
+						badCount += 1
+						bad[badCount] = m
+						continue
+					end
+				end
+			elseif stage == 2 then
+				if skipQuiets then
+					stage, i = 3, 0
+					continue
+				end
+				if n < 0 then
+					n = genQuiets(side, castle, inCheck, history, quiets)
+					i = 0
+					if k1 ~= 0 or counter ~= 0 then
+						for j = 1, n do
+							local x = band(quiets[j], 131071)
+							if x == k1 then
+								quiets[j] = 3932160000 + x
+							elseif x == k2 then
+								quiets[j] = 3801088000 + x
+							elseif x == counter then
+								quiets[j] = 3670016000 + x
+							end
+						end
+					end
+				end
+				if i >= n then
+					stage, quietAt, i = 3, i, 0
+					continue
+				end
+				i += 1
+				quietAt = i
+				m = pickNext(quiets, i, n)
+				if m == hashMove then
+					continue
+				end
+				quiet = true
+			else
+				if i >= badCount then
+					break
+				end
+				i += 1
+				m = bad[i]
+			end
+
+			if prunable and best > -MATE_BOUND then
+				if quiet then
+					if depth <= 5 and (quietsTried >= (3 + depth * depth) // (improving and 1 or 2) or eval + 100 + 85 * depth <= alpha) then
+						skipQuiets = true
+						continue
+					end
+				elseif stage == 3 and depth <= 4 and not exchangeAtLeast(m, side, -100 * depth) then
+					continue
+				end
+			end
+			if quiet then
+				quietsTried += 1
+			end
+
+			local nk, nep, nc, check = makeMove(m, side, ply, key, ep, castle, inCheck)
+			if not nk then
+				continue
+			end
+			legal += 1
+			gameKeys[rootIndex + ply] = nk
+			local pc = uPiece[ply]
+			local nhalf = half + 1
+			if uCap[ply] ~= 0 or pc == side then
+				nhalf = 0
+			end
+			local nd = depth - 1
+			local tag = (pc + 7) * 128 + extract(m, 7, 7)
+			local v
+			if legal == 1 then
+				v = -search(nd, -beta, -alpha, ply + 1, -side, nk, nep, nc, nhalf, check, true, tag)
+			else
+				local r = 0
+				if selective and quiet and depth >= 3 and legal > 3 and not inCheck then
+					r = LMR[min(depth, 63)][min(legal, 63)] - history[band(m, 16383)] // 4096
+					if pvNode then
+						r -= 1
+					end
+					if check then
+						r -= 1
+					end
+					if not improving then
+						r += 1
+					end
+					if m == k1 or m == k2 then
+						r -= 1
+					end
+					if r > nd - 1 then
+						r = nd - 1
+					end
+					if r < 0 then
+						r = 0
+					end
+				end
+				v = -search(nd - r, -alpha - 1, -alpha, ply + 1, -side, nk, nep, nc, nhalf, check, true, tag)
+				if v > alpha and r > 0 then
+					v = -search(nd, -alpha - 1, -alpha, ply + 1, -side, nk, nep, nc, nhalf, check, true, tag)
+				end
+				if v > alpha and v < beta then
+					v = -search(nd, -beta, -alpha, ply + 1, -side, nk, nep, nc, nhalf, check, true, tag)
+				end
+			end
+			undoMove(m, side, ply)
+
+			if v > best then
+				best = v
+				if v > alpha then
+					alpha = v
+					bestMove = m
+					if ply == 1 then
+						rootBest = m
+					end
+					if v >= beta then
+						if quiet then
+							if m ~= k1 then
+								killer2[ply], killer1[ply] = k1, m
+							end
+							if prevMove ~= 0 then
+								counterMove[prevMove] = m
+							end
+							local bonus = min(16 * depth * depth, 1200)
+							local at = band(m, 16383)
+							local old = history[at]
+							history[at] = old + bonus - (old * bonus) // 8192
+							if stage == 2 then
+								for j = 1, quietAt - 1 do
+									at = band(quiets[j], 16383)
+									old = history[at]
+									history[at] = old - bonus - (old * bonus) // 8192
+								end
+							end
+						end
+						break
+					end
+				end
+			end
+		end -- continue target
+
+		if legal == 0 then
+			return inCheck and (-MATE + ply - 1) or 0
+		end
+		local sc = best
+		if sc > MATE_BOUND then
+			sc += ply - 1
+		elseif sc < -MATE_BOUND then
+			sc -= ply - 1
+		end
+		ttKey[slot], ttMove[slot], ttScore[slot] = key, (bestMove ~= 0) and bestMove or hashMove, sc
+		ttInfo[slot] = depth * 4 + ((best >= beta) and 2 or ((best > alpha0) and 1 or 3))
+		return best
+	end
+
+	-- ------------------------------------------------------------------------
+	-- Root
+	-- ------------------------------------------------------------------------
+	local function positionKey(side, ep, castle)
+		local key = Z_CASTLE[castle + 1]
+		for _, list in ipairs({ whites, blacks }) do
+			for i = 1, list[65] do
+				key += Z_PIECE[sq[list[i]] + 7][list[i]]
+			end
+		end
+		if side == -1 then
+			key += Z_SIDE
+		end
+		if ep ~= 0 then
+			key += Z_EP[(ep - 2) % 10 + 1]
+		end
+		return key
+	end
+
+	-- Loads a FEN and returns side, en passant square, castling rights, halfmove clock and key
+	local function setPosition(fen)
+		local parts = string.split(fen, " ")
+		for i = 1, 128 do
+			sq[i] = OFF
+		end
+		local file, rank = 0, 7
+		for r = 0, 7 do
+			for f = 0, 7 do
+				sq[22 + f + r * 10] = 0
+			end
+		end
+		for ch in string.gmatch(parts[1], ".") do
+			if ch == "/" then
+				file, rank = 0, rank - 1
+			elseif tonumber(ch) then
+				file += tonumber(ch)
+			else
+				local low = string.lower(ch)
+				local id = PIECE_ID[low]
+				if id and file <= 7 and rank >= 0 then -- variant FENs can carry extra symbols
+					sq[22 + file + rank * 10] = (ch == low) and -id or id
+				end
+				file += 1
+			end
+		end
+		whites[65], blacks[65] = 0, 0
+		for t = 6, 1, -1 do
+			for i = 0, 63 do
+				local s = 22 + i % 8 + (i // 8) * 10
+				if abs(sq[s]) == t then
+					local list = (sq[s] > 0) and whites or blacks
+					local n = list[65] + 1
+					list[65], list[n], slotOf[s] = n, s, n
+				end
+			end
+		end
+		if whites[65] == 0 or blacks[65] == 0 or sq[whites[1]] ~= 6 or sq[blacks[1]] ~= -6
+			or (whites[65] > 1 and sq[whites[2]] == 6) or (blacks[65] > 1 and sq[blacks[2]] == -6) then
+			return nil -- the search needs exactly one king per side
+		end
+		local side = (parts[2] == "b") and -1 or 1
+		local cs, castle = parts[3] or "-", 0
+		if string.find(cs, "K", 1, true) and sq[26] == 6 and sq[29] == 4 then castle += 1 end
+		if string.find(cs, "Q", 1, true) and sq[26] == 6 and sq[22] == 4 then castle += 2 end
+		if string.find(cs, "k", 1, true) and sq[96] == -6 and sq[99] == -4 then castle += 4 end
+		if string.find(cs, "q", 1, true) and sq[96] == -6 and sq[92] == -4 then castle += 8 end
+		local ep = PureChess.algToSq(parts[4]) or 0
+		if ep ~= 0 and sq[ep - 10 * side - 1] ~= side and sq[ep - 10 * side + 1] ~= side then
+			ep = 0 -- only kept when a capture is possible, so transpositions share one key
+		end
+		return side, ep, castle, tonumber(parts[5]) or 0, positionKey(side, ep, castle)
+	end
+
+	local function moveToUci(m)
+		local promo = PROMO_CHAR[rshift(m, 14) - 3] or ""
+		return PureChess.sqToAlg(band(m, 127)) .. PureChess.sqToAlg(extract(m, 7, 7)) .. promo
+	end
+
+	local function findMove(uci, side, ep, castle, inCheck)
+		local caps, quiets = capList[1], quietList[1]
+		for i = 1, genCaptures(side, ep, caps) do
+			local m = band(caps[i], 131071)
+			if moveToUci(m) == uci then
+				return m
+			end
+		end
+		for i = 1, genQuiets(side, castle, inCheck, historyW, quiets) do
+			local m = band(quiets[i], 131071)
+			if moveToUci(m) == uci then
+				return m
+			end
+		end
+		return nil
+	end
+
+	-- Replays the game so repetitions of earlier positions are seen. Returns how many keys were
+	-- stored, or 0 when the move list does not lead to the searched position.
+	local function loadGameKeys(ucis, targetKey)
+		local side, ep, castle, _, key = setPosition(START_FEN)
+		local inCheck = false
+		gameKeys[1] = key
+		for i = 1, #ucis do
+			local m = findMove(ucis[i], side, ep, castle, inCheck)
+			if not m then
+				return 0
+			end
+			key, ep, castle, inCheck = makeMove(m, side, 1, key, ep, castle, inCheck)
+			if not key then
+				return 0
+			end
+			side = -side
+			gameKeys[i + 1] = key
+		end
+		return key == targetKey and #ucis or 0
+	end
+
+	-- Follows hash moves from the searched position
+	local function principalVariation(fen, firstMove, length)
+		local side, ep, castle, _, key = setPosition(fen)
+		local inCheck = isAttacked(((side == 1) and whites or blacks)[1], -side)
+		local pv, m = {}, firstMove
+		while m and #pv < length do
+			local uci = moveToUci(m)
+			if findMove(uci, side, ep, castle, inCheck) ~= m then
+				break
+			end
+			local nk
+			nk, ep, castle, inCheck = makeMove(m, side, 1, key, ep, castle, inCheck)
+			if not nk then
+				break
+			end
+			pv[#pv + 1] = uci
+			key, side = nk, -side
+			local slot = key % TT_SIZE + 1
+			m = (ttKey[slot] == key and ttMove[slot] ~= 0) and ttMove[slot] or nil
+		end
+		return pv
+	end
+
+	function PureChess.search(fen, maxDepth, timeBudget, cancelFn, recentUcis)
+		local t0 = clock()
+		local board = PureChess.new(fen)
+		local booked = PureChess.bookMove(board, fen)
+		if booked then
+			return booked
+		end
+		local legalRoot = board:legalMoves()
+		if #legalRoot == 0 then
+			return nil
+		end
+
+		searchSerial += 1
+		local serial = searchSerial
+		local side, ep, castle, half, key = setPosition(fen)
+		if not side then
+			return nil
+		end
+		local played = 0
+		if type(recentUcis) == "table" and #recentUcis > 0 and half > 0 then
+			played = loadGameKeys(recentUcis, key)
+			setPosition(fen)
+		end
+		rootIndex = played + 1
+		gameKeys[rootIndex] = key
+		local inCheck = isAttacked(((side == 1) and whites or blacks)[1], -side)
+		resetAccumulator()
+
+		for i = 1, 16384 do
+			historyW[i] = historyW[i] // 2
+			historyB[i] = historyB[i] // 2
+		end
+		for p = 1, MAX_PLY + 12 do
+			killer1[p], killer2[p] = 0, 0
+		end
+		nodes, nextCheck, rootBest = 0, 128, 0
+		cancelled, lastYield, deadline = cancelFn, t0, t0 + (timeBudget or 0.55)
+
+		local bestMove, bestScore, reached = 0, 0, 0
+		local limit = math.clamp(maxDepth or 24, 1, 40)
+		selective = limit > 3
+		if #legalRoot == 1 then
+			limit = min(limit, 2)
+		end
+		for d = 1, limit do
+			local lo, hi, width = -INF, INF, 25
+			if d >= 4 and abs(bestScore) < MATE_BOUND then
+				lo, hi = bestScore - width, bestScore + width
+			end
+			local ok, v
+			while true do
+				ok, v = pcall(search, d, lo, hi, 1, side, key, ep, castle, half, inCheck, false, 0)
+				if not ok then
+					break
+				elseif v <= lo and lo > -INF then
+					hi = (lo + hi) // 2
+					width *= 2
+					lo = (width > 500) and -INF or v - width
+				elseif v >= hi and hi < INF then
+					width *= 2
+					hi = (width > 500) and INF or v + width
+				else
+					break
+				end
+			end
+			if not ok and v ~= ABORT then
+				error(v, 0)
+			end
+			if serial ~= searchSerial then
+				break -- superseded: rootBest and the board now belong to the newer search
+			end
+			if rootBest ~= 0 then
+				bestMove = rootBest
+			end
+			if not ok then
+				break
+			end
+			bestScore, reached = v, d
+			if abs(v) > MATE_BOUND and MATE - abs(v) <= d then
+				break
+			end
+		end
+
+		local bestUci = (bestMove ~= 0) and moveToUci(bestMove) or PureChess.moveToUci(legalRoot[1])
+		local pv = (bestMove ~= 0 and serial == searchSerial) and principalVariation(fen, bestMove, 6) or { bestUci }
+		local whiteScore = bestScore * side
+		local mateVal = nil
+		if abs(whiteScore) > MATE_BOUND then
+			local movesToMate = max(1, (MATE - abs(whiteScore) + 1) // 2)
+			mateVal = (whiteScore > 0) and movesToMate or -movesToMate
+		end
+		return {
+			best = bestUci,
+			ponder = pv[2],
+			evalCp = whiteScore,
+			mate = mateVal,
+			depth = max(reached, 1),
+			nodes = nodes,
+			ms = floor((clock() - t0) * 1000),
+			pv = pv,
+			san = board:moveToSan(board:moveFromUci(bestUci)),
+			source = "Luau",
 		}
 	end
 end
@@ -4136,8 +5518,8 @@ local function syncConfigFromUI()
 	if Options.StockfishDepth and tonumber(Options.StockfishDepth.Value) then
 		CONFIG.StockfishDepth = math.clamp(math.floor(tonumber(Options.StockfishDepth.Value)), 8, 18)
 	end
-	if Options.LuauDepth and tonumber(Options.LuauDepth.Value) then
-		CONFIG.LuauMaxDepth = math.clamp(math.floor(tonumber(Options.LuauDepth.Value)), 3, 8)
+	if Options.LuauMaxPly and tonumber(Options.LuauMaxPly.Value) then
+		CONFIG.LuauMaxDepth = math.clamp(math.floor(tonumber(Options.LuauMaxPly.Value)), 3, 30)
 	end
 	if Options.VpsApiUrl and type(Options.VpsApiUrl.Value) == "string" then
 		CONFIG.VpsApiUrl = string.gsub(Options.VpsApiUrl.Value, "^%s*(.-)%s*$", "%1")
@@ -4472,14 +5854,15 @@ do
 		Default = true,
 		Tooltip = "Re-queues the hub through queue_on_teleport on cross-server matches",
 	})
-	MenuGroup:AddSlider("LuauDepth", {
+	-- A new id on purpose: configs saved under the old 3..8 slider would cap the new engine
+	MenuGroup:AddSlider("LuauMaxPly", {
 		Text = "Offline Luau Depth",
-		Default = 6,
+		Default = 24,
 		Min = 3,
-		Max = 8,
+		Max = 30,
 		Rounding = 0,
 		Suffix = " ply",
-		Tooltip = "Maximum depth for the offline fallback engine",
+		Tooltip = "Depth ceiling for the offline engine; thinking time normally stops it first",
 	})
 	MenuGroup:AddInput("VpsApiUrl", {
 		Text = "Stockfish VPS URL",
@@ -4557,7 +5940,7 @@ do
 			ThemeManager:SetLibrary(Library)
 			SaveManager:SetLibrary(Library)
 			SaveManager:IgnoreThemeSettings()
-			SaveManager:SetIgnoreIndexes({ "MenuKeybind", "VpsApiUrl" })
+			SaveManager:SetIgnoreIndexes({ "MenuKeybind", "VpsApiUrl", "AutoFarm", "AutoPlay", "AutoFindMatch" })
 			if type(SaveManager.SetLoadingOrder) == "function" then
 				SaveManager:SetLoadingOrder(true, { "Input", "Dropdown", "Slider", "ColorPicker", "KeyPicker", "Toggle" })
 			end
@@ -4571,6 +5954,23 @@ do
 end
 
 syncConfigFromUI()
+
+
+-- ---------------------------------------------------------------------------
+-- Session-only consent (beverlybuild section 5)
+-- End of file: after the UI exists, outside every pcall, so it always runs.
+-- These ids are also in SetIgnoreIndexes, so they are never persisted.
+-- ---------------------------------------------------------------------------
+do
+    local SESSION_ONLY = { "AutoFarm", "AutoPlay", "AutoFindMatch" }
+    for _, optId in ipairs(SESSION_ONLY) do
+        CONFIG["Session" .. optId] = false
+        local tg = Library and Library.Toggles and Library.Toggles[optId]
+        if tg and type(tg.SetValue) == "function" then
+            pcall(function() tg:SetValue(false) end)
+        end
+    end
+end
 
 -- 6. SAFE AUTO-PLAY VIA REAL VIRTUAL INPUT CLICKS (PASSES u152, fromInput() & bl=0)
 -- ============================================================================
